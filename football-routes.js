@@ -8,6 +8,11 @@
 //   POST /api/football/discussion               { matchId }         -> latest 50 comments
 //   POST /api/football/discussion/post          { matchId, text }   -> add a comment
 //   POST /api/football/discussion/delete        { matchId, commentId } -> delete my comment
+//   POST /api/football/posts                    {}                  -> Fan Zone: latest 40 posts
+//   POST /api/football/posts/create             { text, kind, match } -> publish a post
+//   POST /api/football/posts/like               { postId, on }      -> like / unlike
+//   POST /api/football/posts/delete             { postId }          -> delete my post
+//   POST /api/football/posts/report             { postId }          -> report a post
 //
 // Needs env FOOTBALL_API_KEY (API-Football key, kept on Render, never in the app).
 // Broadcasters are verified by the MudyHub team and stored in football/broadcasters/{league_key}.
@@ -198,4 +203,98 @@ export default function registerFootball({ app, db, authenticatedUid }) {
             return res.json({ ok: true });
         } catch (e) { return sendError(res, e, "Could not delete the comment."); }
     });
+    // ---------- Fan Zone: community posts (victory, defeat, prediction, banter) ----------
+    const KINDS = { victory: 1, defeat: 1, prediction: 1, banter: 1, general: 1 };
+    const lastFanPost = new Map();   // uid -> time of last post
+    const postId = v => { const s = String(v || ""); if (!/^[-\w]{10,40}$/.test(s)) throw fail(400, "Invalid post."); return s; };
+    const postView = (id, p, uid) => ({
+        id,
+        name: p.name || "",
+        avatar: p.avatar || "",
+        kind: KINDS[p.kind] ? p.kind : "general",
+        text: p.text || "",
+        match: p.match && p.match.label ? { id: p.match.id, label: p.match.label } : null,
+        at: p.at || 0,
+        likes: p.likes ? Object.keys(p.likes).length : 0,
+        liked: !!(p.likes && p.likes[uid]),
+        mine: p.uid === uid
+    });
+
+    app.post("/api/football/posts", async (req, res) => {
+        try {
+            const uid = await authenticatedUid(req);
+            const snap = await db.ref("footballPosts").limitToLast(40).once("value");
+            const posts = [];
+            snap.forEach(c => {
+                const p = c.val() || {};
+                // Posts reported by 5 or more people are hidden (the author still sees their own).
+                if (p.reports && Object.keys(p.reports).length >= 5 && p.uid !== uid) return;
+                posts.push(postView(c.key, p, uid));
+            });
+            posts.reverse();   // newest first
+            return res.json({ ok: true, posts });
+        } catch (e) { return sendError(res, e, "Posts could not load."); }
+    });
+
+    app.post("/api/football/posts/create", async (req, res) => {
+        try {
+            const uid = await authenticatedUid(req);
+            const b = req.body || {};
+            const kind = KINDS[b.kind] ? b.kind : "general";
+            const text = String(b.text || "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, 500);
+            if (text.length < 2) throw fail(400, "Write something first.");
+            const mid = Number(b.match && b.match.id);
+            const label = String((b.match && b.match.label) || "").slice(0, 100);
+            const match = Number.isSafeInteger(mid) && mid > 0 && label ? { id: mid, label } : null;
+            const now = Date.now();
+            if (now - (lastFanPost.get(uid) || 0) < 30000) throw fail(429, "Please wait 30 seconds before posting again.");
+            lastFanPost.set(uid, now);
+            const u = (await db.ref(`users/${uid}`).once("value")).val() || {};
+            const name = String(u.fullName || u.fullname || u.username || "MudyHub User").slice(0, 60);
+            const avatar = typeof u.avatarUrl === "string" && /^https:\/\//.test(u.avatarUrl) ? u.avatarUrl.slice(0, 300) : "";
+            const ref = db.ref("footballPosts").push();
+            const post = { uid, name, avatar, kind, text, at: now };
+            if (match) post.match = match;
+            await ref.set(post);
+            return res.json({ ok: true, post: postView(ref.key, post, uid) });
+        } catch (e) { return sendError(res, e, "Your post could not be published."); }
+    });
+
+    app.post("/api/football/posts/like", async (req, res) => {
+        try {
+            const uid = await authenticatedUid(req);
+            const id = postId((req.body || {}).postId);
+            const ref = db.ref(`footballPosts/${id}`);
+            if (!(await ref.child("uid").once("value")).exists()) throw fail(404, "This post is no longer available.");
+            if ((req.body || {}).on === true) await ref.child(`likes/${uid}`).set(true);
+            else await ref.child(`likes/${uid}`).remove();
+            const likes = (await ref.child("likes").once("value")).numChildren();
+            return res.json({ ok: true, likes });
+        } catch (e) { return sendError(res, e, "Could not update your like."); }
+    });
+
+    app.post("/api/football/posts/delete", async (req, res) => {
+        try {
+            const uid = await authenticatedUid(req);
+            const id = postId((req.body || {}).postId);
+            const ref = db.ref(`footballPosts/${id}`);
+            const owner = await ref.child("uid").once("value");
+            if (!owner.exists()) return res.json({ ok: true });
+            if (owner.val() !== uid) throw fail(403, "You can only delete your own posts.");
+            await ref.remove();
+            return res.json({ ok: true });
+        } catch (e) { return sendError(res, e, "Could not delete the post."); }
+    });
+
+    app.post("/api/football/posts/report", async (req, res) => {
+        try {
+            const uid = await authenticatedUid(req);
+            const id = postId((req.body || {}).postId);
+            const ref = db.ref(`footballPosts/${id}`);
+            if (!(await ref.child("uid").once("value")).exists()) return res.json({ ok: true });
+            await ref.child(`reports/${uid}`).set(Date.now());
+            return res.json({ ok: true });
+        } catch (e) { return sendError(res, e, "Could not send your report."); }
+    });
+
 }
