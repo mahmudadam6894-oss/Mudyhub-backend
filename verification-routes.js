@@ -54,6 +54,21 @@ export default function registerVerification({ app, admin, db, authenticatedUid,
   });
 
   // ---------- submit ----------
+  // Age band from a date of birth (YYYY-MM-DD). Returns "minor", "18-24", "25-34", "35+" or null.
+  // Used once, when the identity application is submitted. Only the band is kept after approval.
+  const ageBandFromDob = dobStr => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dobStr || ""));
+    if (!m) return null;
+    const dob = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+    if (isNaN(dob) || dob.getUTCFullYear() !== +m[1] || dob.getUTCMonth() !== +m[2] - 1) return null;
+    const t = new Date();
+    let age = t.getUTCFullYear() - dob.getUTCFullYear();
+    if (t.getUTCMonth() < dob.getUTCMonth() || (t.getUTCMonth() === dob.getUTCMonth() && t.getUTCDate() < dob.getUTCDate())) age--;
+    if (age < 18) return "minor";
+    if (age > 100) return null;
+    return age <= 24 ? "18-24" : age <= 34 ? "25-34" : "35+";
+  };
+
   app.post("/api/verification/submit", async (req, res) => {
     try {
       const uid = await authenticatedUid(req);
@@ -80,6 +95,8 @@ export default function registerVerification({ app, admin, db, authenticatedUid,
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dob) || isNaN(dobDate) || dobDate >= new Date()) throw fail(400, "Enter a valid date of birth.");
       const age = (Date.now() - dobDate.getTime()) / (365.25 * 24 * 3600 * 1000);
       if (age < 18) throw fail(403, "Identity verification is for adults aged 18 and above.");
+      const ageBand = ageBandFromDob(dob);
+      if (!ageBand || ageBand === "minor") throw fail(403, "Identity verification is for adults aged 18 and above.");
       if (!/^\+?\d{10,15}$/.test(whatsapp)) throw fail(400, "Enter a valid WhatsApp number.");
       if (!/^\d{11}$/.test(nin)) throw fail(400, "NIN must contain exactly 11 digits.");
       if (b.consent !== true) throw fail(400, "Please confirm your consent.");
@@ -99,7 +116,7 @@ export default function registerVerification({ app, admin, db, authenticatedUid,
       if (clash) throw fail(409, "This NIN is already linked to another MudyHub account. Contact Support if you think this is a mistake.");
 
       await db.ref(`verificationApplications/${uid}`).set({
-        uid, fullName, dateOfBirth: dob, whatsapp,
+        uid, fullName, dateOfBirth: dob, ageBand, whatsapp,
         ninHash: hash, ninLastFour: nin.slice(-4),
         documentKey, selfieKey,
         status: "pending", submittedAt: now(), consent: true, consentAt: now(),
@@ -145,8 +162,11 @@ export default function registerVerification({ app, admin, db, authenticatedUid,
 
       const t = now();
       if (b.decision === "approve") {
-        await db.ref(`verificationApplications/${uid}`).update({ status: "approved", reviewedBy: actor.uid, reviewedAt: t, rejectionReason: "" });
-        await db.ref(`users/${uid}`).update({ identityStatus: "approved", identityVerifiedAt: t });
+        // The approved age band goes on the account. The full date of birth is removed from the record.
+        const band = app_.ageBand || ageBandFromDob(app_.dateOfBirth);
+        if (!band || band === "minor") throw fail(400, "This application has no valid adult age. Reject it with a reason.");
+        await db.ref(`verificationApplications/${uid}`).update({ status: "approved", reviewedBy: actor.uid, reviewedAt: t, rejectionReason: "", ageBand: band, dateOfBirth: null });
+        await db.ref(`users/${uid}`).update({ identityStatus: "approved", identityVerifiedAt: t, identityAgeBand: band });
         await writeAudit(actor, "identity_approve", "verification", uid, "", { status: "pending" }, { status: "approved" });
         return res.json({ ok: true, status: "approved" });
       }

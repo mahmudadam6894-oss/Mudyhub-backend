@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { presignRead, headObject, deleteObject, r2Configured } from './r2-storage.js';
 // MudyHub True Connection — server-enforced routes (Express + Firebase Admin SDK)
 //
 // Mount in server.js AFTER authenticatedUid / requireAdmin / writeAudit are defined:
@@ -33,6 +34,9 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
   const REQUIRE_VERIFIED = String(process.env.TC_REQUIRE_VERIFIED || 'true') !== 'false';
   // V2 features (prompts, prompt-comments, first-message rule). Off unless TC_V2_ENABLED=true.
   const V2 = String(process.env.TC_V2_ENABLED || 'false') === 'true';
+  // A passed member is not shown again for 30 days.
+  const PASS_WINDOW_MS = 30 * 24 * 3600 * 1000;
+  const passedRecently = (passes, other) => Number((passes || {})[other] || 0) > Date.now() - PASS_WINDOW_MS;
   const FIRST_MESSAGE_MS = 48 * 60 * 60 * 1000;
   const DAY_MS = 24 * 60 * 60 * 1000;
   const DAILY_REQUEST_LIMIT = Math.max(1, Number(process.env.TC_DAILY_REQUEST_LIMIT || 5));
@@ -85,13 +89,12 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
   // Location is stored as free text, e.g. "Kano, Kano". The state is the last part.
   const stateOf = loc => String(loc || '').split(',').pop().trim().toLowerCase();
   // Photos are private files; the app receives a link that expires after one hour.
-  async function photoLinkFor(profile) {
-    const first = Array.isArray(profile && profile.photos) ? [...profile.photos].sort((a, b) => a.slot - b.slot)[0] : null;
-    const bucketName = process.env.FIREBASE_STORAGE_BUCKET;
-    if (!first || !first.path || !bucketName) return '';
-    const [url] = await admin.storage().bucket(bucketName).file(first.path).getSignedUrl({ action: 'read', expires: now() + SIGNED_URL_MS });
-    return url;
-  }
+  // Discover never shows a photo: the placeholder stays until both people accept.
+  async function photoLinkFor() { return ''; }
+  // A member has a usable photo when at least one photo is stored in the private R2 storage.
+  const hasPhoto = p => Array.isArray(p && p.photos) && p.photos.some(x => x && typeof x.key === 'string' && x.key.startsWith('tc-photos/') && x.review === 'approved');
+  const hasPendingPhoto = p => Array.isArray(p && p.photos) && p.photos.some(x => x && x.review !== 'approved' && typeof x.key === 'string');
+  async function removeTcPhoto(p) { if (p && p.key) await deleteObject(p.key).catch(() => {}); }
 
   // Pending first-message deadline: if the accepter never writes, the connection closes.
   async function expireUnopenedConnection(c) {
@@ -121,6 +124,8 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     if (!e || e.eligible !== true || e.suspended === true || !BANDS.includes(e.ageBand) || e.rulesVersion !== RULES_VERSION) return null;
     const user = await val(`users/${uid}`);
     if (!user || user.banned === true || user.walletFrozen === true) return null;
+    // Checked on every request: if identity approval is removed, access stops straight away.
+    if (user.identityStatus !== 'approved') return null;
     return e;
   }
   async function requireEligible(uid) {
@@ -152,29 +157,47 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     const verified = user.identityStatus === 'approved';
     if (REQUIRE_VERIFIED && !verified) fail(403, 'Complete MudyHub account verification first (Profile → Verification), then come back.');
     if (existing && existing.approval === 'rejected') fail(403, 'Your True Connection application was not approved. Contact Support if you think this is a mistake.');
-    const band = ageBandFromDob(body.dob);
+    // The age band comes only from the approved identity check. Nothing typed here is trusted.
+    const identityRecord = await val(`verificationApplications/${uid}`);
+    const band = user.identityAgeBand || (identityRecord && identityRecord.dateOfBirth ? ageBandFromDob(identityRecord.dateOfBirth) : null);
     if (band === 'minor') fail(403, 'True Connection is for adults aged 18 and above.');
-    if (!band) fail(400, 'Enter a valid date of birth (YYYY-MM-DD).');
+    if (!BANDS.includes(band)) fail(403, 'Complete MudyHub identity verification first (Profile → Verification), then come back.');
     // Admin approval is on by default (platformSettings/trueConnectionRequiresApproval !== false).
     const settings = (await val('platformSettings')) || {};
     const needsApproval = settings.trueConnectionRequiresApproval !== false;
     // Only the age band is stored — never the date of birth.
     await db.ref(`trueConnectionEligibility/${uid}`).set({
-      eligible: !needsApproval, approval: needsApproval ? 'pending' : 'approved', appliedAt: now(), ageBand: band, ageSelfDeclared: true, accountVerified: verified,
+      eligible: !needsApproval, approval: needsApproval ? 'pending' : 'approved', appliedAt: now(), ageBand: band, ageSelfDeclared: false, ageSource: 'verified_identity', accountVerified: verified,
       rulesVersion: RULES_VERSION, rulesAcceptedAt: now(), suspended: false
     });
     return { ageBand: band, pendingApproval: needsApproval };
   });
 
   // ---------------------------------------------------------------- profile
+  // Intentions are chosen from a list (one or more). Free text is accepted only for older app versions.
+  const INTENTIONS = ['friendship', 'dating', 'serious', 'marriage'];
+  const INTENTION_LABEL = { friendship: 'friendship', dating: 'dating', serious: 'serious relationship', marriage: 'marriage' };
+  function intentionText(b) {
+    const list = Array.isArray(b.intentionList) ? b.intentionList.filter(x => INTENTIONS.includes(x)) : [];
+    if (list.length) return [...new Set(list)].map(x => INTENTION_LABEL[x]).join(', ');
+    const legacy = clean(b.intentions, 160);
+    if (legacy) return legacy;
+    fail(400, 'Choose at least one: Friendship, Dating, Serious relationship or Marriage.');
+  }
+
   route('/api/tc/profile', async (uid, b) => {
     const e = await requireEligible(uid);
     const live = await val(`trueConnectionLive/${uid}`);
+    const prevPriv = (await val(`trueConnectionProfiles/${uid}`)) || {};
     const p = {
       uid, active: b.active !== false, ageBand: e.ageBand,
-      bio: clean(b.bio, 160), about: clean(b.about, 500), intentions: clean(b.intentions, 160),
+      showAge: typeof b.showAge === 'boolean' ? b.showAge : prevPriv.showAge !== false,
+      showLocation: typeof b.showLocation === 'boolean' ? b.showLocation : prevPriv.showLocation !== false,
+      acceptingRequests: typeof b.acceptingRequests === 'boolean' ? b.acceptingRequests : prevPriv.acceptingRequests !== false,
+      bio: clean(b.bio, 160), about: clean(b.about, 500), intentions: intentionText(b),
+      languages: clean(b.languages, 80), occupation: clean(b.occupation, 60),
       values: clean(b.values, 160), interests: clean(b.interests, 160), location: clean(b.location, 80),
-      prompts: V2 ? cleanPrompts(b.prompts, true) : [],
+      prompts: V2 ? (Array.isArray(b.prompts) ? cleanPrompts(b.prompts, true) : (prevPriv.prompts || [])) : [],
       communication: COMM.includes(b.communication) ? b.communication : 'any',
       agePreference: AGE_PREF.includes(b.agePreference) ? b.agePreference : 'any',
       locationPreference: LOC_PREF.includes(b.locationPreference) ? b.locationPreference : 'any',
@@ -182,7 +205,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     };
     if (p.bio.length < 10 || p.about.length < 20) fail(400, 'Please write a short bio (10+ characters) and a description of yourself (20+ characters).');
     if (!p.location) fail(400, 'Add your city or state.');
-    for (const k of ['bio', 'about', 'intentions', 'values', 'interests', 'location'])
+    for (const k of ['bio', 'about', 'intentions', 'values', 'interests', 'location', 'languages', 'occupation'])
       if (CONTACT_RE.test(p[k])) fail(400, 'Do not include phone numbers, emails, links or handles. Contact details can be shared after you connect.');
     const user = await val(`users/${uid}`);
     p.avatarUrl = clean((user && (user.avatarUrl || user.profilePic)) || '', 2000);
@@ -260,6 +283,8 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     await requireEligible(uid);
     const target = clean(b.targetUid, 128);
     if (!target || target === uid) fail(400, 'Invalid selection.');
+    const targetProfile = await val(`trueConnectionProfiles/${target}`);
+    if (targetProfile && targetProfile.acceptingRequests === false) fail(409, 'This member is not accepting new requests right now.');
     const recs = await val(`trueConnectionRecommendations/${uid}`);
     const shown = await val(`tcDiscoverShown/${uid}/${target}`);
     if (!shown && (!recs || !recs.candidates || !recs.candidates[target])) fail(403, 'You can only approach people you were shown in Recommendations or Discover.');
@@ -435,6 +460,51 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     return { reportId: rr.key };
   });
 
+  // Pass: a silent "not now". The other member is not told, and is not shown again for 30 days.
+  route('/api/tc/pass', async (uid, b) => {
+    await requireEligible(uid);
+    const target = clean(b.targetUid, 128);
+    if (!target || target === uid) fail(400, 'Invalid selection.');
+    await db.ref(`trueConnectionPasses/${uid}/${target}`).set(now());
+    return { ok: true };
+  });
+
+  // Block: stops all contact both ways and ends the connection at once.
+  route('/api/tc/block', async (uid, b) => {
+    const c = await loadConnection(uid, b.connectionId);
+    const other = c.userA === uid ? c.userB : c.userA;
+    await db.ref(`blocks/${uid}/${other}`).set(true);
+    await closeConnection(c.id, 'blocked', uid);
+    return { blocked: true };
+  });
+
+  // Unmatch: ends the connection at once (no seven-day period). Use End for ordinary endings.
+  route('/api/tc/unmatch', async (uid, b) => {
+    const c = await loadConnection(uid, b.connectionId);
+    await closeConnection(c.id, 'unmatch', uid);
+    return { ok: true };
+  });
+
+  // Conversation ideas: one based on a shared interest, then general prompts.
+  const STARTERS = [
+    'What is something you learned recently that surprised you?',
+    'What does a good weekend look like for you?',
+    'What is one value you would never compromise on?',
+    'What are you hoping to build in the next year?',
+    'How do you like to be encouraged when things are hard?'
+  ];
+  route('/api/tc/starters', async (uid, b) => {
+    const c = await loadConnection(uid, b.connectionId);
+    if (c.status !== 'active' && c.status !== 'ending') fail(409, 'This connection is not active.');
+    const other = c.userA === uid ? c.userB : c.userA;
+    const me = (await val(`trueConnectionProfiles/${uid}`)) || {};
+    const them = (await val(`trueConnectionProfiles/${other}`)) || {};
+    const theirs = split(them.interests);
+    const shared = split(me.interests).filter(x => theirs.includes(x));
+    const ideas = shared.length ? [`You both mentioned ${shared[0]}. What got you into it?`] : [];
+    return { starters: ideas.concat(STARTERS).slice(0, 3) };
+  });
+
   // ---------------------------------------------------------------- state (single read for the UI)
   // ---------------------------------------------------------------- privacy: connection details
   // Only an active or resolving participant can read the other person's first name and photo.
@@ -449,7 +519,10 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     const p = (await val(`trueConnectionProfiles/${other}`)) || {};
     let avatarUrl = clean(p.avatarUrl || '', 2000);
     if (!/^(https?:\/\/|data:image\/)/i.test(avatarUrl) || avatarUrl.length > 1500) avatarUrl = '';
-    return { id: c.id, chatId: `tc_${c.id}`, otherUid: other, firstName, avatarUrl };
+    // The photo opens only for an active or resolving connection, through a link that expires after 15 minutes.
+    const photo = [...(Array.isArray(p.photos) ? p.photos : [])].filter(x => x && x.key && x.review === 'approved').sort((x, y) => x.slot - y.slot)[0];
+    const photoUrl = photo && r2Configured() ? await presignRead(photo.key, 900).catch(() => '') : '';
+    return { id: c.id, chatId: `tc_${c.id}`, otherUid: other, firstName, avatarUrl, photoUrl };
   });
 
   // ---------------------------------------------------------------- privacy: export my data
@@ -496,26 +569,23 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     return { deleted: true, message: 'Your True Connection profile, prompts and pending requests were removed. Any open connection was closed.' };
   });
 
-  // ---------------------------------------------------------------- photos (private storage, up to four)
-  route('/api/tc/photos/upload', async (uid, b) => {
+  // ---------------------------------------------------------------- photos (private R2 storage, up to four)
+  // Flow: the app uploads the file through /api/files (purpose "tc-photo"), then attaches the key here.
+  route('/api/tc/photos/attach', async (uid, b) => {
     await requireEligible(uid);
     const slot = Number(b.slot);
     if (!Number.isInteger(slot) || slot < 0 || slot >= PHOTO_SLOTS) fail(400, 'Choose a photo slot from 1 to 4.');
-    const m = /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(String(b.dataUrl || ''));
-    if (!m) fail(400, 'Upload a JPEG or PNG photo.');
-    const buf = Buffer.from(m[2], 'base64');
-    if (buf.length > PHOTO_MAX_BYTES) fail(400, 'That photo is too large. Use one under 600 KB.');
-    const bucketName = process.env.FIREBASE_STORAGE_BUCKET;
-    if (!bucketName) fail(500, 'Photo storage is not configured yet.');
+    const key = String(b.key || '');
+    if (!new RegExp(`^tc-photos/${uid}/[A-Za-z0-9_.-]+\\.(jpg|jpeg|png)$`).test(key)) fail(400, 'Upload the photo first.');
+    if (!r2Configured()) fail(503, 'Photo storage is not set up yet.');
+    const head = await headObject(key).catch(() => null);
+    if (!head) fail(400, 'Your photo was not received. Please upload it again.');
+    if (Number(head.ContentLength || head.size || 0) > PHOTO_MAX_BYTES) fail(400, 'That photo is too large. Use one under 600 KB.');
     const existing = (await val(`trueConnectionProfiles/${uid}/photos`)) || [];
     const old = existing.find(p => p.slot === slot);
-    const ext = m[1].endsWith('png') ? 'png' : 'jpg';
-    const path = `tcPhotos/${uid}/${crypto.randomUUID()}.${ext}`;
-    const bucket = admin.storage().bucket(bucketName);
-    await bucket.file(path).save(buf, { resumable: false, contentType: m[1], metadata: { cacheControl: 'private, max-age=0' } });
-    const next = existing.filter(p => p.slot !== slot).concat([{ slot, path, uploadedAt: now() }]).sort((x, y) => x.slot - y.slot);
+    const next = existing.filter(p => p.slot !== slot).concat([{ slot, key, uploadedAt: now(), review: 'pending' }]).sort((x, y) => x.slot - y.slot);
     await db.ref(`trueConnectionProfiles/${uid}/photos`).set(next);
-    if (old && old.path) await bucket.file(old.path).delete().catch(() => {});
+    if (old && old.key && old.key !== key) await removeTcPhoto(old);
     return { slot, count: next.length };
   });
 
@@ -527,8 +597,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     if (!gone) fail(404, 'No photo in that slot.');
     const left = existing.filter(p => p.slot !== slot);
     await db.ref(`trueConnectionProfiles/${uid}/photos`).set(left.length ? left : null);
-    const bucketName = process.env.FIREBASE_STORAGE_BUCKET;
-    if (bucketName && gone.path) await admin.storage().bucket(bucketName).file(gone.path).delete().catch(() => {});
+    await removeTcPhoto(gone);
     return { count: left.length };
   });
 
@@ -539,7 +608,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     await requireEligible(uid);
     const me = await val(`trueConnectionProfiles/${uid}`);
     if (!me || me.active === false) fail(409, 'Save your profile before using Discover.');
-    if (!Array.isArray(me.photos) || !me.photos.length) fail(409, 'Add at least one photo before using Discover.');
+    if (!hasPhoto(me)) fail(409, hasPendingPhoto(me) ? 'Your photo is being checked. You can use Discover once it is approved.' : 'Add at least one photo before using Discover.');
     const day = new Date().toISOString().slice(0, 10);
     const used = Number((await val(`tcDiscoverViews/${uid}/${day}`)) || 0);
     if (used >= DISCOVER_DAILY_VIEWS) fail(429, "You have reached today's Discover limit. It resets tomorrow.");
@@ -549,15 +618,16 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     const allElig = (await val('trueConnectionEligibility')) || {};
     const myBlocks = (await val(`blocks/${uid}`)) || {};
     const cutoff = now() - DECLINE_WINDOW_MS;
+    const myPasses = (await val(`trueConnectionPasses/${uid}`)) || {};
 
     const pool = [];
     for (const [other, p] of Object.entries(allProfiles)) {
-      if (!p || other === uid || p.active === false) continue;
-      if (!Array.isArray(p.photos) || !p.photos.length) continue;
-      if (!Array.isArray(p.prompts) || !p.prompts.length) continue;
+      if (!p || other === uid || p.active === false || p.acceptingRequests === false) continue;
+      if (!hasPhoto(p)) continue;
+      if (V2 && (!Array.isArray(p.prompts) || !p.prompts.length)) continue;
       const e = allElig[other];
       if (!e || e.eligible !== true || e.suspended === true || e.approval === 'rejected') continue;
-      if (myBlocks[other] === true) continue;
+      if (myBlocks[other] === true || passedRecently(myPasses, other)) continue;
       if (!b.nationwide && stateOf(p.location) !== myState) continue;
       pool.push({ other, p });
     }
@@ -570,11 +640,11 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
       if (!b.nationwide) {
         widened = true;
         for (const [other, p] of Object.entries(allProfiles)) {
-          if (!p || other === uid || p.active === false || stateOf(p.location) === myState) continue;
-          if (!Array.isArray(p.photos) || !p.photos.length || !Array.isArray(p.prompts) || !p.prompts.length) continue;
+          if (!p || other === uid || p.active === false || p.acceptingRequests === false || stateOf(p.location) === myState) continue;
+          if (!hasPhoto(p) || (V2 && (!Array.isArray(p.prompts) || !p.prompts.length))) continue;
           const e = allElig[other];
           if (!e || e.eligible !== true || e.suspended === true || e.approval === 'rejected') continue;
-          if (myBlocks[other] === true) continue;
+          if (myBlocks[other] === true || passedRecently(myPasses, other)) continue;
           rows.push({ other, p });
         }
       }
@@ -603,9 +673,9 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
         photoUrl: await photoLinkFor(p),
         bio: clean(p.bio, 160),
         about: clean(p.about, 300),
-        ageBand: p.ageBand || '',
-        state: stateOf(p.location),
-        outsideState,
+        ageBand: p.showAge === false ? '' : (p.ageBand || ''),
+        state: p.showLocation === false ? '' : stateOf(p.location),
+        outsideState: p.showLocation === false ? false : outsideState,
         communication: p.communication || 'any',
         interests: clean(p.interests, 160),
         values: clean(p.values, 160),
@@ -671,6 +741,55 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
       return res.json({ ok: true, reports });
     } catch (e) { return res.status(e.message === 'Forbidden' ? 403 : 401).json({ ok: false, error: e.message === 'Forbidden' ? 'Not allowed.' : 'Sign in again.' }); }
   });
+  // Photo review: list photos waiting for approval (short-lived preview links).
+  app.post('/api/admin/tc/photos/list', async (req, res) => {
+    try {
+      await requireAdmin(req, 'tc:moderate');
+      const snap = await db.ref('trueConnectionProfiles').once('value');
+      const items = [];
+      Object.entries(snap.val() || {}).forEach(([uid, p]) => {
+        Object.values((p && p.photos) || {}).forEach(x => {
+          if (x && x.key && x.review !== 'approved') items.push({ uid, slot: x.slot, key: x.key, uploadedAt: x.uploadedAt || 0 });
+        });
+      });
+      items.sort((a, b) => a.uploadedAt - b.uploadedAt);
+      const photos = [];
+      for (const it of items.slice(0, 100)) {
+        photos.push({ ...it, previewUrl: r2Configured() ? await presignRead(it.key, 300).catch(() => '') : '' });
+      }
+      return res.json({ ok: true, photos });
+    } catch (e) { return res.status(e.message === 'Forbidden' ? 403 : 401).json({ ok: false, error: e.message === 'Forbidden' ? 'Not allowed.' : 'Sign in again.' }); }
+  });
+
+  // Photo review: approve (the photo can be shown) or reject (it is removed, with a reason).
+  app.post('/api/admin/tc/photos/review', async (req, res) => {
+    try {
+      const actor = await requireAdmin(req, 'tc:moderate');
+      const b = req.body || {};
+      const uid = clean(b.uid, 128);
+      const slot = Number(b.slot);
+      if (!uid || !Number.isInteger(slot)) return res.status(400).json({ ok: false, error: 'Invalid photo.' });
+      const list = Object.values((await val(`trueConnectionProfiles/${uid}/photos`)) || {}).filter(Boolean);
+      const target = list.find(x => x.slot === slot);
+      if (!target) return res.status(404).json({ ok: false, error: 'Photo not found.' });
+      if (b.decision === 'approve') {
+        const next = list.map(x => (x.slot === slot ? { ...x, review: 'approved', reviewedBy: actor.uid, reviewedAt: now() } : x));
+        await db.ref(`trueConnectionProfiles/${uid}/photos`).set(next);
+        await writeAudit(actor, 'tc_photo_approve', 'trueConnectionProfile', uid, '', { review: target.review || 'pending' }, { review: 'approved' });
+      } else if (b.decision === 'reject') {
+        const reason = clean(b.reason, 300);
+        if (reason.length < 5) return res.status(400).json({ ok: false, error: 'Give a clear reason for rejecting this photo.' });
+        const next = list.filter(x => x.slot !== slot);
+        await db.ref(`trueConnectionProfiles/${uid}/photos`).set(next.length ? next : null);
+        await deleteObject(target.key).catch(() => {});
+        await writeAudit(actor, 'tc_photo_reject', 'trueConnectionProfile', uid, reason, { review: target.review || 'pending' }, { removed: true });
+      } else {
+        return res.status(400).json({ ok: false, error: 'Decision must be approve or reject.' });
+      }
+      return res.json({ ok: true });
+    } catch (e) { return res.status(e.message === 'Forbidden' ? 403 : 401).json({ ok: false, error: e.message === 'Forbidden' ? 'Not allowed.' : 'Sign in again.' }); }
+  });
+
   app.post('/api/admin/tc/resolve', async (req, res) => {
     try {
       const actor = await requireAdmin(req, 'tc:moderate');
