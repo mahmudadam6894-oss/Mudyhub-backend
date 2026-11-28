@@ -7,7 +7,7 @@
 // Needs env FOOTBALL_API_KEY (API-Football key, kept on Render, never in the app).
 // Broadcasters are verified by the MudyHub team and stored in football/broadcasters/{league_key}.
 
-const CACHE_MS = 10 * 60 * 1000;
+const CACHE_MS = 60 * 60 * 1000;
 const cache = new Map();   // date -> { at, matches }
 
 const DAY = 24 * 60 * 60 * 1000;
