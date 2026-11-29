@@ -14,6 +14,7 @@ import registerVerification from './verification-routes.js';
 import registerStorage from './storage-routes.js';
 import registerProfile from './profile-routes.js';
 import registerFootball from './football-routes.js';
+import registerSupport from './support-routes.js';
 import {
   Document, Packer, Paragraph, TextRun, AlignmentType, ImageRun,
   PageBreak, Footer, PageNumber, HeadingLevel, NumberFormat, TableOfContents, TabStopType, LeaderType
@@ -1458,6 +1459,83 @@ async function authenticatedUid(req) {
 }
 
 
+
+// -----------------------------------------------------
+// ACCOUNT ACTIVATION — called by login.html and signup after verification
+// -----------------------------------------------------
+// FINAL REGISTRATION ACTIVATION — verify Firebase Auth state on the server.
+// Client-submitted emailVerified/phoneVerified values are never trusted.
+// -----------------------------------------------------
+// Phone verification stays built in but is optional until REQUIRE_PHONE_VERIFICATION=true is set on Render.
+const REQUIRE_PHONE_VERIFICATION = String(process.env.REQUIRE_PHONE_VERIFICATION || "").toLowerCase() === "true";
+// Same for email: optional until REQUIRE_EMAIL_VERIFICATION=true is set on Render.
+const REQUIRE_EMAIL_VERIFICATION = String(process.env.REQUIRE_EMAIL_VERIFICATION || "").toLowerCase() === "true";
+app.post("/api/auth/complete-registration", async (req, res) => {
+  let uid;
+  try {
+    uid = await authenticatedUid(req);
+  } catch (_) {
+    return res.status(401).json({ ok: false, error: "Please sign in again." });
+  }
+
+  try {
+    const [authUser, profileSnap] = await Promise.all([
+      admin.auth().getUser(uid),
+      db.ref(`users/${uid}`).once("value")
+    ]);
+    const profile = profileSnap.val();
+
+    if (authUser.disabled || !profile || !authUser.email || String(profile.email || "").trim().toLowerCase() !== authUser.email.toLowerCase()) {
+      return res.status(403).json({ ok: false, error: "Registration cannot be completed." });
+    }
+    if (REQUIRE_EMAIL_VERIFICATION && !authUser.emailVerified) {
+      return res.status(409).json({ ok: false, code: "EMAIL_NOT_VERIFIED", error: "Verify your email address first." });
+    }
+    if (REQUIRE_PHONE_VERIFICATION && !authUser.phoneNumber) {
+      return res.status(409).json({ ok: false, code: "PHONE_NOT_VERIFIED", error: "Verify your phone number first." });
+    }
+    const phoneIsVerified = !!authUser.phoneNumber;
+
+    const normalizedProfilePhone = String(profile.phone || "").replace(/[^+\d]/g, "");
+    const normalizedAuthPhone = String(authUser.phoneNumber || "").replace(/[^+\d]/g, "");
+    if (phoneIsVerified && (!normalizedProfilePhone || normalizedProfilePhone !== normalizedAuthPhone)) {
+      return res.status(409).json({ ok: false, code: "PHONE_MISMATCH", error: "The verified phone number does not match your saved profile number." });
+    }
+
+    const username = String(profile.username || "").trim().toLowerCase();
+    const fullName = String(profile.fullName || profile.fullname || "").trim();
+    const role = String(profile.role || "").trim();
+    const skill = String(profile.skill || profile.skills || "").trim();
+    if (!fullName || !/^[a-z0-9_]{3,20}$/.test(username) || !role || !skill) {
+      return res.status(409).json({ ok: false, code: "PROFILE_INCOMPLETE", error: "Complete your required profile details first." });
+    }
+
+    const [usernameSnap, publicProfileSnap] = await Promise.all([
+      db.ref(`usernameIndex/${username}`).once("value"),
+      db.ref(`publicProfiles/${uid}`).once("value")
+    ]);
+    if (usernameSnap.val() !== uid || !publicProfileSnap.exists() || publicProfileSnap.val()?.uid !== uid || publicProfileSnap.val()?.username !== username) {
+      return res.status(409).json({ ok: false, code: "PROFILE_NOT_READY", error: "Your profile setup is not complete. Please return to signup and try again." });
+    }
+
+    const now = admin.database.ServerValue.TIMESTAMP;
+    await db.ref(`users/${uid}`).update({
+      emailVerified: !!authUser.emailVerified,
+      ...(authUser.emailVerified ? { emailVerifiedAt: now } : {}),
+      phoneVerified: phoneIsVerified,
+      ...(phoneIsVerified ? { phoneVerifiedAt: now } : {}),
+      registrationStatus: "active",
+      accountActivatedAt: now
+    });
+
+    return res.json({ ok: true, registrationStatus: "active" });
+  } catch (error) {
+    console.error("[Registration activation] Failed:", error.message);
+    return res.status(500).json({ ok: false, error: "We could not complete your registration. Please try again." });
+  }
+});
+
+
 // =====================================================================
 // ADMIN AUTHORIZATION + AUDIT — all privileged actions are server-checked
 // =====================================================================
@@ -1859,6 +1937,7 @@ registerVerification({ app, admin, db, authenticatedUid, requireAdmin, writeAudi
 registerStorage({ app, admin, db, authenticatedUid, requireAdmin });
 registerProfile({ app, admin, db, authenticatedUid });
 registerFootball({ app, db, authenticatedUid });
+registerSupport({ app, db, authenticatedUid, requireAdmin, writeAudit });
 app.get("/api/payment-config", async (req, res) => {
   const keys = paystackKeys();
   if (!keys.publicKey) return res.status(503).json({ error: `Paystack ${keys.mode} public key is not configured (it must start with pk_${keys.mode}_).` });
