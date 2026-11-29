@@ -47,6 +47,29 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     const have = String(intentionText || '').toLowerCase().split(',').map(s => s.trim());
     return MODE_MATCH[mode].some(w => have.includes(w));
   };
+  // Compatibility estimate (not a guarantee): intention 30, values 25, interests 20, communication 10, languages 5, age 10.
+  const overlapShare = (a, b) => {
+    const A = split(a), B = split(b);
+    if (!A.length || !B.length) return 0;
+    return A.filter(x => B.includes(x)).length / Math.max(A.length, B.length);
+  };
+  // Compatibility (percent). Starting weights from the True Connection plan; factors with no data on either side are left out.
+  const COMPAT_WEIGHTS = { intentions: 25, values: 20, interests: 15, communication: 10, languages: 5, area: 5 };
+  const shareOrNull = (a, b) => (split(a).length && split(b).length) ? overlapShare(a, b) : null;
+  const compatParts = (me, p) => ({
+    intentions: [COMPAT_WEIGHTS.intentions, shareOrNull(me.intentions, p.intentions), 'Same relationship goal'],
+    values: [COMPAT_WEIGHTS.values, shareOrNull(me.values, p.values), 'Shared values'],
+    interests: [COMPAT_WEIGHTS.interests, shareOrNull(me.interests, p.interests), 'Shared interests'],
+    communication: [COMPAT_WEIGHTS.communication, (!me.communication || !p.communication || me.communication === 'any' || p.communication === 'any' || me.communication === p.communication) ? 1 : 0, 'Similar communication style'],
+    languages: [COMPAT_WEIGHTS.languages, shareOrNull(me.languages, p.languages), 'Speaks a shared language'],
+    area: [COMPAT_WEIGHTS.area, (me.location && p.location) ? (String(me.location).toLowerCase() === String(p.location).toLowerCase() ? 1 : 0) : null, 'Lives in the same area']
+  });
+  const compatPercent = (me, p) => {
+    let total = 0, weight = 0;
+    for (const [w, r] of Object.values(compatParts(me, p))) { if (r === null) continue; total += w * r; weight += w; }
+    return weight ? Math.round((total / weight) * 100) : 0;
+  };
+  const compatReasons = (me, p) => Object.values(compatParts(me, p)).filter(([, r]) => r !== null && r >= 0.5).map(([, , label]) => label).slice(0, 3);
   const fitsPreference = (pref, gender) => pref === 'everyone' || (pref === 'men' && gender === 'male') || (pref === 'women' && gender === 'female');
   const genderMatches = (me, other) => {
     if (!me || !other || !me.gender || !other.gender || !me.genderPreference || !other.genderPreference) return false;
@@ -291,7 +314,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     scored.sort((x, y) => y.score - x.score || x.cu.localeCompare(y.cu));
     const top = scored.slice(0, 3);
     const candidates = {};
-    top.forEach(({ cu, cp }) => { candidates[cu] = publicCard(cu, cp); });
+    top.forEach(({ cu, cp }) => { candidates[cu] = { ...publicCard(cu, cp), compat: compatPercent(me, cp), reasons: compatReasons(me, cp) }; });
     await Promise.all([
       db.ref(`trueConnectionMoods/${uid}`).set(b.mood),
       db.ref(`trueConnectionRecommendations/${uid}`).set({ mood: b.mood, generatedAt: now(), candidates })
@@ -481,6 +504,44 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     await db.ref(`blocks/${uid}/${other}`).set(true);
     await closeConnection(c.id, 'safety_report', uid);
     return { reportId: rr.key };
+  });
+
+  // Report a message: records the message for admin review. It does not end the connection on its own;
+  // members can block or unmatch straight away if they need to.
+  route('/api/tc/message/report', async (uid, b) => {
+    const c = await loadConnection(uid, b.connectionId);
+    const messageId = clean(b.messageId, 128);
+    const reason = clean(b.reason, 1000);
+    if (!messageId) fail(400, 'Choose a message to report.');
+    if (reason.length < 8) fail(400, 'Please describe what happened (at least 8 characters).');
+    const msg = await val(`messages/tc_${c.id}/${messageId}`);
+    if (!msg) fail(404, 'Message not found.');
+    const other = c.userA === uid ? c.userB : c.userA;
+    if (msg.senderId !== other) fail(400, 'You can report messages from the other member.');
+    const rr = db.ref('trueConnectionSafetyReports').push();
+    await rr.set({ id: rr.key, connectionId: c.id, reporterUid: uid, reportedUid: other, messageId, reason, category: 'message', messageText: clean(msg.text, 500), createdAt: now(), status: 'new' });
+    return { reportId: rr.key };
+  });
+
+  // Matches: current and past connections (names and approved photos only after a mutual acceptance).
+  route('/api/tc/matches', async (uid) => {
+    await requireEligible(uid);
+    const snap = await db.ref('trueConnections').orderByChild(`participants/${uid}`).equalTo(true).limitToLast(50).once('value');
+    const rows = Object.entries(snap.val() || {}).map(([id, c]) => ({ id, ...c }));
+    rows.sort((a, b) => Number(b.createdAt || b.startedAt || 0) - Number(a.createdAt || a.startedAt || 0));
+    const matches = [];
+    for (const c of rows) {
+      const other = Object.keys(c.participants || {}).find(x => x !== uid);
+      if (!other) continue;
+      const fullName = String((await val(`users/${other}/fullName`)) || (await val(`users/${other}/fullname`)) || '');
+      const firstName = fullName.split(' ')[0] || 'Member';
+      const prof = (await val(`trueConnectionProfiles/${other}`)) || {};
+      const photo = [...(Array.isArray(prof.photos) ? prof.photos : [])].filter(x => x && x.key && x.review === 'approved').sort((x, y) => x.slot - y.slot)[0];
+      const photoUrl = photo && r2Configured() ? await presignRead(photo.key, 900).catch(() => '') : '';
+      const ended = c.status === 'ended' || c.status === 'closed' || !!c.endedAt;
+      matches.push({ id: c.id, firstName, photoUrl, status: ended ? 'ended' : 'active', endedAt: Number(c.endedAt || 0), reason: String(c.endReason || '') });
+    }
+    return { matches };
   });
 
   // Pass: a silent "not now". The other member is not told, and is not shown again for 30 days.
@@ -681,11 +742,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
       if ((await val(`blocks/${other}/${uid}`)) === true) continue;
       const dec = Number((await val(`trueConnectionDeclines/${pairKey(uid, other)}`)) || 0);
       if (dec && dec > cutoff) continue;
-      const score = overlap(split(me.interests), split(p.interests)) * 3
-        + overlap(split(me.values), split(p.values)) * 4
-        + overlap(split(me.intentions), split(p.intentions)) * 2
-        + (stateOf(p.location) === myState ? 2 : 0)
-        + (me.agePreference === 'any' || me.agePreference === p.ageBand ? 1 : 0);
+      const score = compatPercent(me, p) + (stateOf(p.location) === myState ? 2 : 0);
       scored.push({ other, p, score, outsideState: stateOf(p.location) !== myState });
     }
     scored.sort((a, b2) => b2.score - a.score);
@@ -700,7 +757,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
         bio: clean(p.bio, 160),
         about: clean(p.about, 300),
         ageBand: p.showAge === false ? '' : (p.ageBand || ''),
-        occupation: p.occupation || '', languages: p.languages || '',
+        occupation: p.occupation || '', languages: p.languages || '', compat: compatPercent(me, p), reasons: compatReasons(me, p),
         state: p.showLocation === false ? '' : stateOf(p.location),
         outsideState: p.showLocation === false ? false : outsideState,
         communication: p.communication || 'any',
