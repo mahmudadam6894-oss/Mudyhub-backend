@@ -17,6 +17,7 @@ const RULES = {
     "verification-doc":    { prefix: "verification", types: ["image/jpeg", "image/png", "application/pdf"], max: 5 * MB,   adminPerm: "verification" },
     "verification-selfie": { prefix: "verification", types: ["image/jpeg", "image/png"],                    max: 5 * MB,   adminPerm: "verification" },
     "tc-photo":            { prefix: "tc-photos",    types: ["image/jpeg", "image/png"],                    max: 600 * 1024 },
+    "support-screenshot":  { prefix: "support",      types: ["image/jpeg", "image/png"],                    max: 5 * MB },
     "status-image":        { prefix: "status",       types: ["image/jpeg"],                                 max: 10 * MB, public: true },
     "status-video":        { prefix: "status",       types: ["video/mp4", "video/webm", "video/quicktime"], max: 10 * MB, public: true },
     "status-audio":        { prefix: "status",       types: ["audio/webm", "audio/mp4", "audio/ogg"],       max: 10 * MB, public: true },
