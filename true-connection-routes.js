@@ -37,6 +37,21 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
   // A passed member is not shown again for 30 days.
   const PASS_WINDOW_MS = 30 * 24 * 3600 * 1000;
   const passedRecently = (passes, other) => Number((passes || {})[other] || 0) > Date.now() - PASS_WINDOW_MS;
+  // Gender: each person says who they are and who they want to meet. Both must fit for a member to be shown.
+  const GENDERS = ['male', 'female', 'other'];
+  const GENDER_PREFS = ['men', 'women', 'everyone'];
+  // Connection mode: Friendship, Dating, or Serious (serious relationship or marriage). "all" shows everyone.
+  const MODE_MATCH = { friendship: ['friendship'], dating: ['dating'], serious: ['serious relationship', 'marriage'] };
+  const inMode = (mode, intentionText) => {
+    if (!mode || mode === 'all' || !MODE_MATCH[mode]) return true;
+    const have = String(intentionText || '').toLowerCase().split(',').map(s => s.trim());
+    return MODE_MATCH[mode].some(w => have.includes(w));
+  };
+  const fitsPreference = (pref, gender) => pref === 'everyone' || (pref === 'men' && gender === 'male') || (pref === 'women' && gender === 'female');
+  const genderMatches = (me, other) => {
+    if (!me || !other || !me.gender || !other.gender || !me.genderPreference || !other.genderPreference) return false;
+    return fitsPreference(me.genderPreference, other.gender) && fitsPreference(other.genderPreference, me.gender);
+  };
   const FIRST_MESSAGE_MS = 48 * 60 * 60 * 1000;
   const DAY_MS = 24 * 60 * 60 * 1000;
   const DAILY_REQUEST_LIMIT = Math.max(1, Number(process.env.TC_DAILY_REQUEST_LIMIT || 5));
@@ -189,11 +204,16 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     const e = await requireEligible(uid);
     const live = await val(`trueConnectionLive/${uid}`);
     const prevPriv = (await val(`trueConnectionProfiles/${uid}`)) || {};
+    if (b.gender !== undefined && b.gender !== '' && !GENDERS.includes(b.gender)) fail(400, 'Choose male, female or other.');
+    if (b.genderPreference !== undefined && b.genderPreference !== '' && !GENDER_PREFS.includes(b.genderPreference)) fail(400, 'Choose who you want to meet: men, women or everyone.');
+    const gender = b.gender !== undefined ? b.gender : (prevPriv.gender || '');
+    const genderPreference = b.genderPreference !== undefined ? b.genderPreference : (prevPriv.genderPreference || '');
     const p = {
       uid, active: b.active !== false, ageBand: e.ageBand,
       showAge: typeof b.showAge === 'boolean' ? b.showAge : prevPriv.showAge !== false,
       showLocation: typeof b.showLocation === 'boolean' ? b.showLocation : prevPriv.showLocation !== false,
       acceptingRequests: typeof b.acceptingRequests === 'boolean' ? b.acceptingRequests : prevPriv.acceptingRequests !== false,
+      gender, genderOther: gender === 'other' ? clean(b.genderOther !== undefined ? b.genderOther : prevPriv.genderOther, 30) : '', genderPreference,
       bio: clean(b.bio, 160), about: clean(b.about, 500), intentions: intentionText(b),
       languages: clean(b.languages, 80), occupation: clean(b.occupation, 60),
       values: clean(b.values, 160), interests: clean(b.interests, 160), location: clean(b.location, 80),
@@ -248,9 +268,9 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     if (now() - last < REC_COOLDOWN_MS) fail(429, 'Please wait a few seconds before refreshing.');
     await db.ref(`trueConnectionMatchRateLimit/${uid}`).set(now());
 
-    const [poolSnap, myBlocks, myDeclines] = await Promise.all([
+    const [poolSnap, myBlocks, myDeclines, myPassesR] = await Promise.all([
       db.ref('trueConnectionProfiles').orderByChild('active').equalTo(true).limitToFirst(POOL_LIMIT).once('value'),
-      val(`blocks/${uid}`), val('trueConnectionDeclines')
+      val(`blocks/${uid}`), val('trueConnectionDeclines'), val(`trueConnectionPasses/${uid}`)
     ]);
     const blocked = myBlocks || {}, declines = myDeclines || {};
     const scored = [];
@@ -260,6 +280,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     for (const [cu, cp] of Object.entries(pool)) {
       if (cu === uid || !cp || cp.uid !== cu) continue;
       if (blocked[cu] === true) continue;
+      if (passedRecently(myPassesR, cu) || cp.acceptingRequests === false || !genderMatches(me, cp)) continue;
       if (declines[pairKey(uid, cu)] && now() - declines[pairKey(uid, cu)] < DECLINE_COOLOFF_MS) continue;
       if (!(await eligibilityOf(cu))) continue;
       if (await val(`trueConnectionLive/${cu}`)) continue;
@@ -285,6 +306,8 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     if (!target || target === uid) fail(400, 'Invalid selection.');
     const targetProfile = await val(`trueConnectionProfiles/${target}`);
     if (targetProfile && targetProfile.acceptingRequests === false) fail(409, 'This member is not accepting new requests right now.');
+    const myGenderProfile = (await val(`trueConnectionProfiles/${uid}`)) || {};
+    if (targetProfile && !genderMatches(myGenderProfile, targetProfile)) fail(409, 'This member is not available to you.');
     const recs = await val(`trueConnectionRecommendations/${uid}`);
     const shown = await val(`tcDiscoverShown/${uid}/${target}`);
     if (!shown && (!recs || !recs.candidates || !recs.candidates[target])) fail(403, 'You can only approach people you were shown in Recommendations or Discover.');
@@ -608,6 +631,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     await requireEligible(uid);
     const me = await val(`trueConnectionProfiles/${uid}`);
     if (!me || me.active === false) fail(409, 'Save your profile before using Discover.');
+    const mode = MODE_MATCH[b.mode] ? b.mode : 'all';
     if (!hasPhoto(me)) fail(409, hasPendingPhoto(me) ? 'Your photo is being checked. You can use Discover once it is approved.' : 'Add at least one photo before using Discover.');
     const day = new Date().toISOString().slice(0, 10);
     const used = Number((await val(`tcDiscoverViews/${uid}/${day}`)) || 0);
@@ -628,6 +652,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
       const e = allElig[other];
       if (!e || e.eligible !== true || e.suspended === true || e.approval === 'rejected') continue;
       if (myBlocks[other] === true || passedRecently(myPasses, other)) continue;
+      if (!genderMatches(me, p) || !inMode(mode, p.intentions)) continue;
       if (!b.nationwide && stateOf(p.location) !== myState) continue;
       pool.push({ other, p });
     }
@@ -645,6 +670,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
           const e = allElig[other];
           if (!e || e.eligible !== true || e.suspended === true || e.approval === 'rejected') continue;
           if (myBlocks[other] === true || passedRecently(myPasses, other)) continue;
+      if (!genderMatches(me, p) || !inMode(mode, p.intentions)) continue;
           rows.push({ other, p });
         }
       }
@@ -674,6 +700,7 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
         bio: clean(p.bio, 160),
         about: clean(p.about, 300),
         ageBand: p.showAge === false ? '' : (p.ageBand || ''),
+        occupation: p.occupation || '', languages: p.languages || '',
         state: p.showLocation === false ? '' : stateOf(p.location),
         outsideState: p.showLocation === false ? false : outsideState,
         communication: p.communication || 'any',
