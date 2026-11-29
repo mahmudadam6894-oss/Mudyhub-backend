@@ -506,6 +506,35 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     return { reportId: rr.key };
   });
 
+  // Photos in True Connection chats: only the two members of an active connection can send or open them.
+  const IMAGE_WINDOW_MS = 10 * 60 * 1000, IMAGE_LIMIT = 5, IMAGE_MAX_BYTES = 3 * 1024 * 1024;
+  route('/api/tc/chat/image', async (uid, b) => {
+    const c = await loadConnection(uid, b.connectionId);
+    if (c.status !== 'active' && c.status !== 'ending') fail(409, 'This connection is not active.');
+    const key = String(b.key || '');
+    if (!new RegExp(`^chat/${uid}/[A-Za-z0-9_.-]+\\.(jpg|jpeg|png)$`).test(key)) fail(400, 'Upload the photo first.');
+    if (!r2Configured()) fail(503, 'Photo storage is not set up yet.');
+    const head = await headObject(key).catch(() => null);
+    if (!head) fail(400, 'Your photo was not received. Please try again.');
+    if (Number(head.ContentLength || head.size || 0) > IMAGE_MAX_BYTES) fail(400, 'That photo is too large.');
+    const recent = Object.values((await val(`trueConnectionImageRate/${uid}`)) || {}).filter(x => Number(x) > now() - IMAGE_WINDOW_MS);
+    if (recent.length >= IMAGE_LIMIT) fail(429, 'Please wait a few minutes before sending more photos.');
+    await db.ref(`trueConnectionImageRate/${uid}`).push(now());
+    const msgRef = db.ref(`messages/tc_${c.id}`).push();
+    await msgRef.set({ senderId: uid, senderName: '', text: '', imageUrl: '', imageKey: key, createdAt: now(), readBy: { [uid]: true } });
+    return { messageId: msgRef.key };
+  });
+
+  // Opens one photo for a member of the connection. The link expires after 15 minutes.
+  route('/api/tc/chat/image-link', async (uid, b) => {
+    const c = await loadConnection(uid, b.connectionId);
+    if (c.status !== 'active' && c.status !== 'ending') fail(409, 'This connection has ended.');
+    const msg = await val(`messages/tc_${c.id}/${clean(b.messageId, 128)}`);
+    if (!msg || !msg.imageKey || msg.deletedForAll) fail(404, 'Photo not found.');
+    if (!r2Configured()) fail(503, 'Photo storage is not set up yet.');
+    return { url: await presignRead(msg.imageKey, 900), expiresIn: 900 };
+  });
+
   // Report a message: records the message for admin review. It does not end the connection on its own;
   // members can block or unmatch straight away if they need to.
   route('/api/tc/message/report', async (uid, b) => {
