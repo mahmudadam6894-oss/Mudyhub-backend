@@ -1,3 +1,4 @@
+import { sendPush } from './push.js';
 // MudyHub V1 — extra admin routes (ES module).
 // Registered from server.js:
 // registerAdminV1({ app, admin, db, requireAdmin, writeAudit, adminResponseError });
@@ -2310,6 +2311,7 @@ export default function registerAdminV1({
           { status: 'pending', claimedAmount }, { status: 'credited', received, credited, uid: initial.uid })
       ]);
       results.forEach((r, i) => { if (r.status === 'rejected') console.error('[AIRTIME-CASH] record', i, 'failed for', id, r.reason?.message); });
+      sendPush(initial.uid, 'Airtime to Cash approved', `₦${credited.toLocaleString('en-NG')} has been credited to your wallet.`, '/wallet');
       return { status: 'credited', credited, received };
     } catch (e) {
       // Safe to put it back in the queue: a second attempt cannot credit twice (see creditOnce).
@@ -2339,6 +2341,7 @@ export default function registerAdminV1({
       type: 'airtime_to_cash', read: false, createdAt: stamp,
       message: `Your Airtime to Cash request for ₦${Number(r.amount).toLocaleString('en-NG')} ${r.network} was not approved. Reason: ${reason}`
     }).catch(() => {});
+    sendPush(r.uid, 'Airtime to Cash not approved', `Your request for ₦${Number(r.amount).toLocaleString('en-NG')} ${r.network} was not approved. Reason: ${reason}`, '/airtime');
     await writeAudit(actor, 'airtime_cash_reject', 'airtimeCash', id, reason, { status: 'pending' }, { status: 'rejected', uid: r.uid }).catch(e => console.error('[AIRTIME-CASH] audit failed', e.message));
     return { status: 'rejected' };
   });

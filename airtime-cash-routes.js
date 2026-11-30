@@ -10,6 +10,7 @@
 // ============================================================================
 
 import crypto from 'crypto';
+import { sendPush } from './push.js';
 
 const NETWORKS = ['MTN', 'AIRTEL', 'GLO', '9MOBILE'];
 const now = () => Date.now();
@@ -186,6 +187,8 @@ export function registerAirtimeCash({ app, db, authenticatedUid }) {
         type: 'airtime_to_cash', read: false, createdAt: now(),
         message: `Your Airtime to Cash request for ${naira(amount)} ${network} was submitted. You will be paid after the airtime is verified.`
       }).catch(() => {});
+
+      sendPush(uid, 'Request submitted', `Your Airtime to Cash request for ${naira(amount)} ${network} is awaiting verification.`, '/airtime');
 
       return res.status(201).json({
         ok: true, request: publicRequest(request),
