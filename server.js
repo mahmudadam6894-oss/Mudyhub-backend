@@ -15,6 +15,7 @@ import registerStorage from './storage-routes.js';
 import registerProfile from './profile-routes.js';
 import registerFootball from './football-routes.js';
 import registerSupport from './support-routes.js';
+import registerAirtimeCash from './airtime-cash-routes.js';
 import registerDataAirtime from './data-airtime-routes.js';
 import {
   Document, Packer, Paragraph, TextRun, AlignmentType, ImageRun,
@@ -1939,6 +1940,7 @@ registerStorage({ app, admin, db, authenticatedUid, requireAdmin });
 registerProfile({ app, admin, db, authenticatedUid });
 registerFootball({ app, db, authenticatedUid });
 registerSupport({ app, db, authenticatedUid, requireAdmin, writeAudit });
+registerAirtimeCash({ app, db, authenticatedUid });
 registerDataAirtime({ app, db, authenticatedUid, requireAdmin });
 app.get("/api/payment-config", async (req, res) => {
   const keys = paystackKeys();
