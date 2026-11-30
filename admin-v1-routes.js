@@ -2271,7 +2271,7 @@ export default function registerAdminV1({
     // Only one admin can work on a request at a time. A request abandoned for 2 minutes can be taken over.
     const t0 = Date.now();
     const claim = await ref.transaction(cur => {
-      if (!cur) return;
+      if (cur === null) return cur; // first pass has no data yet: returning null makes Firebase retry with the real value
       if (cur.status === 'pending') return { ...cur, status: 'processing', processingBy: actor.uid, processingAt: t0, updatedAt: t0 };
       if (cur.status === 'processing' && t0 - Number(cur.processingAt || 0) > 120000) return { ...cur, processingBy: actor.uid, processingAt: t0, updatedAt: t0 };
       return;
@@ -2315,7 +2315,7 @@ export default function registerAdminV1({
       return { status: 'credited', credited, received };
     } catch (e) {
       // Safe to put it back in the queue: a second attempt cannot credit twice (see creditOnce).
-      await ref.transaction(cur => (cur && cur.status === 'processing' && cur.processingBy === actor.uid)
+      await ref.transaction(cur => (cur === null) ? cur : (cur.status === 'processing' && cur.processingBy === actor.uid)
         ? { ...cur, status: 'pending', processingBy: null, processingAt: null, updatedAt: Date.now() } : undefined).catch(() => {});
       throw e;
     }
@@ -2329,7 +2329,8 @@ export default function registerAdminV1({
     const ref = db.ref(`${CASH_NODE}/${id}`);
     const stamp = Date.now();
     const result = await ref.transaction(cur => {
-      if (!cur || cur.status !== 'pending') return;
+      if (cur === null) return cur; // first pass has no data yet: Firebase retries with the real value
+      if (cur.status !== 'pending') return;
       return { ...cur, status: 'rejected', rejectReason: reason, reviewedBy: actor.uid, reviewedByName: clean(actor.name || 'Admin', 80), reviewedAt: stamp, updatedAt: stamp };
     });
     if (!result.committed) {

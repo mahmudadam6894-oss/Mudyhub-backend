@@ -219,7 +219,8 @@ export function registerAirtimeCash({ app, db, authenticatedUid }) {
       const id = clean(req.body?.requestId || req.body?.id, 80);
       if (!/^acr_[a-f0-9]{32}$/.test(id)) throw fail(400, 'Invalid request ID.');
       const result = await db.ref(`airtimeCashRequests/${id}`).transaction(cur => {
-        if (!cur || cur.uid !== uid || cur.status !== 'pending') return;
+        if (cur === null) return cur; // first pass has no data yet: Firebase retries with the real value
+        if (cur.uid !== uid || cur.status !== 'pending') return;
         return { ...cur, status: 'cancelled', updatedAt: now() };
       });
       if (!result.committed) throw fail(409, 'This request cannot be cancelled. It may already be under review.');
