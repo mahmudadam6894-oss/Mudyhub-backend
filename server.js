@@ -29,37 +29,47 @@ try { JSZipLib = (await import('jszip')).default; } catch (_) { console.warn('[S
 dotenv.config();
 const app = express();
 
+
 // -----------------------------------------------------
-// MIDDLEWARE
+// MIDDLEWARE — CORS
 // -----------------------------------------------------
 const allowedOrigins = new Set(
   String(process.env.FRONTEND_ORIGINS || 'https://mudyhub.pages.dev')
-    .split(',').map(v => v.trim()).filter(Boolean)
+    .split(',')
+    .map(v => v.trim())
+    .filter(Boolean)
 );
+
 app.use(cors({
   origin(origin, callback) {
-    // Allow non-browser clients with no Origin header and only configured browser origins.
-    if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+    // Allow non-browser clients without an Origin header.
+    if (!origin) return callback(null, true);
+
+    // Allow configured production frontend origins.
+    if (allowedOrigins.has(origin)) {
+      return callback(null, true);
+    }
+
+    // Allow localhost for SPCK local development only.
+    try {
+      const parsed = new URL(origin);
+
+      if (
+        parsed.protocol === 'http:' &&
+        ['localhost', '127.0.0.1'].includes(parsed.hostname)
+      ) {
+        return callback(null, true);
+      }
+    } catch (_) {}
+
     return callback(new Error('Origin not allowed by CORS.'));
   },
   methods: ['GET', 'POST', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
+
 app.use(express.json({ limit: '50mb' }));
 
-// Master Control switches (Super Admin) enforced on the server, not just hidden in the UI.
-let _guardCache = { at: 0, v: {} };
-app.use(async (req, res, next) => {
-  if (req.method !== 'POST' || req.path.startsWith('/api/admin/')) return next();
-  try {
-    if (Date.now() - _guardCache.at > 5000) _guardCache = { at: Date.now(), v: (await db.ref('platformSettings').once('value')).val() || {} };
-    const s = _guardCache.v, p = req.path;
-    if (s.emergencyLock === true) return res.status(503).json({ ok: false, error: 'MudyHub is temporarily locked for safety. Please try again later.' });
-    if (s.walletOpsPaused === true && ['/api/withdraw', '/api/create-topup-intent', '/api/verify-topup'].includes(p)) return res.status(503).json({ ok: false, error: 'Wallet operations are paused for a short while. Please try again later.' });
-    if (s.trueConnectionEnabled === false && p.startsWith('/api/tc/')) return res.status(503).json({ ok: false, error: 'True Connection is temporarily unavailable.' });
-  } catch (e) { /* never block users because the settings read failed */ }
-  return next();
-});
 
 // -----------------------------------------------------
 // ENV CHECK & FIREBASE ADMIN SETUP
