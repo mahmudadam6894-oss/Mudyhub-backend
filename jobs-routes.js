@@ -116,16 +116,69 @@ export default function registerJobs({ app, admin, db, authenticatedUid }) {
         return res.json({ ok: true, status: 'rejected' });
       }
       if (b.decision === 'hire') {
-        if (current.status === 'hired') throw fail(400, 'This applicant is already hired.');
-        if (current.status === 'rejected') throw fail(400, 'Rejected applicants cannot be hired.');
-        // Count the hire once, even if the request is repeated.
-        const positions = Math.max(1, Number(job.positions || 1));
-        await setApplicationStatus(jobId, applicantUid, 'hired', { hiredAt: Date.now() });
-        const counted = await db.ref(`graduateJobs/${jobId}/hiredCount`).transaction(n => Number(n || 0) + 1);
-        const hiredCount = Number(counted.snapshot.val() || 0);
-        if (hiredCount >= positions) await db.ref(`graduateJobs/${jobId}`).update({ status: 'filled', filledAt: Date.now() });
-        return res.json({ ok: true, status: 'hired', hiredCount, positions });
-      }
+  if (current.status === 'hired') {
+    throw fail(400, 'This applicant is already hired.');
+  }
+
+  if (current.status === 'rejected') {
+    throw fail(400, 'Rejected applicants cannot be hired.');
+  }
+
+  // Atomically transition this applicant to hired.
+  const now = Date.now();
+  const applicantRef = db.ref(`jobApplicants/${jobId}/${applicantUid}`);
+
+  const hired = await applicantRef.transaction(applicant => {
+    if (!applicant) return;
+
+    if (
+      applicant.status !== 'applied' &&
+      applicant.status !== 'shortlisted'
+    ) return;
+
+    applicant.status = 'hired';
+    applicant.updatedAt = now;
+    applicant.hiredAt = now;
+
+    return applicant;
+  });
+
+  if (!hired.committed) {
+    throw fail(
+      409,
+      'This applicant has already been decided or is no longer eligible.'
+    );
+  }
+
+  await db.ref(
+    `userApplications/${applicantUid}/${jobId}`
+  ).update({
+    status: 'hired',
+    updatedAt: now
+  });
+
+  const positions = Math.max(1, Number(job.positions || 1));
+
+  const counted = await db.ref(
+    `graduateJobs/${jobId}/hiredCount`
+  ).transaction(n => Number(n || 0) + 1);
+
+  const hiredCount = Number(counted.snapshot.val() || 0);
+
+  if (hiredCount >= positions) {
+    await db.ref(`graduateJobs/${jobId}`).update({
+      status: 'filled',
+      filledAt: now
+    });
+  }
+
+  return res.json({
+    ok: true,
+    status: 'hired',
+    hiredCount,
+    positions
+  });
+}
       throw fail(400, 'Decision must be shortlist, hire or reject.');
     } catch (e) { return reply(res, e); }
   });
