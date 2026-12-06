@@ -8,7 +8,13 @@
 //
 // Feature routes (verification, True Connection, status, posts) save the returned key in the database
 // and call presignRead() themselves after their own permission checks.
-
+import { spawn } from "child_process";
+import { createWriteStream, createReadStream } from "fs";
+import { mkdtemp, rm, stat } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
+import { pipeline } from "stream/promises";
+import ffmpegPath from "ffmpeg-static";
 import crypto from "crypto";
 import { r2Configured, presignUpload, presignRead, headObject, deleteObject } from "./r2-storage.js";
 
@@ -162,6 +168,159 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
             return res.status(e.status || 500).json({ error: e.status ? e.message : "Reels could not load. Please try again." });
         }
     });
+
+    
+    // ---------- Video trimming: private R2 -> FFmpeg -> private R2 ----------
+    app.post("/api/files/trim-video", async (req, res) => {
+        let workDir;
+
+        try {
+            checkConfigured();
+
+            if (!ffmpegPath) {
+                throw fail(503, "Video processing is unavailable.");
+            }
+
+            const uid = await authenticatedUid(req);
+            await activeUser(uid);
+
+            const body = req.body || {};
+            const originalKey = String(body.originalKey || "");
+            const start = Number(body.start);
+            const end = Number(body.end);
+
+            if (
+                !SAFE_KEY.test(originalKey) ||
+                !originalKey.startsWith("posts/" + uid + "/")
+            ) {
+                throw fail(403, "You cannot edit this video.");
+            }
+
+            if (
+                !Number.isFinite(start) ||
+                !Number.isFinite(end) ||
+                start < 0 ||
+                end <= start ||
+                end - start > 120
+            ) {
+                throw fail(400, "Choose a valid video section up to 120 seconds.");
+            }
+
+            const info = await headObject(originalKey);
+
+            if (
+                !info ||
+                info.size <= 0 ||
+                info.size > 10 * MB ||
+                !["video/mp4", "video/webm", "video/quicktime"].includes(info.contentType)
+            ) {
+                throw fail(400, "The original video is missing or unsupported.");
+            }
+
+            workDir = await mkdtemp(join(tmpdir(), "mudyhub-trim-"));
+
+            const inputPath = join(workDir, "original-video");
+            const outputPath = join(workDir, "trimmed-video.mp4");
+
+            await pipeline(
+                await getObjectStream(originalKey),
+                createWriteStream(inputPath)
+            );
+
+            await new Promise((resolve, reject) => {
+    const args = [
+        "-y",
+        "-ss", String(start),
+        "-i", inputPath,
+        "-t", String(end - start),
+        "-map", "0:v:0",
+        "-map", "0:a?",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-crf", "27",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-movflags", "+faststart",
+        "-sn",
+        outputPath
+    ];
+
+    const child = spawn(ffmpegPath, args);
+    let errorText = "";
+    let settled = false;
+
+    const timer = setTimeout(() => {
+        if (settled) return;
+
+        settled = true;
+        child.kill("SIGKILL");
+        reject(fail(504, "Video processing took too long. Please try a shorter video."));
+    }, 90000);
+
+    child.stderr.on("data", chunk => {
+        errorText += chunk.toString();
+
+        if (errorText.length > 12000) {
+            errorText = errorText.slice(-12000);
+        }
+    });
+
+    child.on("error", err => {
+        if (settled) return;
+
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+    });
+
+    child.on("close", code => {
+        if (settled) return;
+
+        settled = true;
+        clearTimeout(timer);
+
+        if (code === 0) {
+            resolve();
+        } else {
+            reject(new Error(
+                "Video processing failed: " + errorText.slice(-1500)
+            ));
+        }
+    });
+});
+
+            const outputInfo = await stat(outputPath);
+
+            if (!outputInfo.size || outputInfo.size > 10 * MB) {
+                throw fail(400, "The trimmed video exceeds the 10 MB upload limit.");
+            }
+
+            const newKey =
+                `posts/${uid}/${crypto.randomUUID()}.mp4`;
+
+            await putProcessedVideo(
+                newKey,
+                createReadStream(outputPath),
+                outputInfo.size
+            );
+
+            return res.json({
+                ok: true,
+                key: newKey,
+                size: outputInfo.size,
+                type: "video"
+            });
+
+        } catch (e) {
+            return reply(res, e);
+        } finally {
+            if (workDir) {
+                await rm(workDir, { recursive: true, force: true }).catch(() => {});
+            }
+        }
+    });
+        
 
     // ---------- 4. delete (owner only) ----------
     app.post("/api/files/delete", async (req, res) => {
