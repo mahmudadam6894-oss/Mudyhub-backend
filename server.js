@@ -1819,62 +1819,165 @@ app.post('/api/admin/withdrawal/action', async (req, res) => {
     return res.json({ok:true,status:'rejected',refundedAmount:amount});
   } catch (e) { return adminResponseError(res, e); }
 });
+
 app.post('/api/admin/campaign/review', async (req, res) => {
   try {
     const actor = await requireAdmin(req, 'campaigns');
     const id = String(req.body?.id || '').trim();
     const node = req.body?.node === 'adminAds' ? 'adminAds' : 'campaigns';
     const decision = req.body?.decision;
-    const reason = String(req.body?.reason || '').trim().slice(0,500);
-    if (!id || !['approve','reject'].includes(decision)) throw new Error('Invalid campaign review request.');
-    const itemRef = db.ref(`${node}/${id}`); const snap = await itemRef.once('value');
-    if (!snap.exists()) throw new Error('Campaign not found.');
-    const item = snap.val();
-    if (!['pending','review'].includes(item.status)) throw new Error('This campaign is not awaiting review.');
-    if (decision === 'reject') {
-      if (!reason) throw new Error('A rejection reason is required.');
-      const creatorUid = String(item.creatorId || item.userId || '');
-      const escrow = Math.max(0, Number(item.totalEscrowLocked || 0));
-      if (escrow > 0 && creatorUid) {
-        const userRef = db.ref(`users/${creatorUid}`);
-        let alreadyRefunded = false;
-        const refund = await userRef.transaction(user => {
-          if (user === null) return user;   // first local run is null in the Admin SDK: let Firebase retry with the real value
-          const claims = user.adminRefundClaims || {};
-          if (claims[`campaign_${id}`]) { alreadyRefunded = true; return user; }
-          user.walletBalance = Number(user.walletBalance || 0) + escrow;
-          claims[`campaign_${id}`] = { amount:escrow, at:Date.now() }; user.adminRefundClaims = claims;
-          return user;
-        });
-        if (!refund.committed || !refund.snapshot.exists()) throw new Error('Campaign escrow refund could not be committed. Review the account before retrying.');
-        await db.ref(`walletLedger/${creatorUid}/campaign_refund_${id}`).set({type:'campaign_refund',direction:'credit',amount:escrow,reference:id,description:'Refund for rejected Promote campaign',status:'completed',createdAt:Date.now(),adminUid:actor.uid});
-      }
-      await itemRef.update({status:'rejected',rejectionReason:reason,reviewedAt:Date.now(),reviewedBy:actor.uid,totalEscrowLocked:0,escrowReleasedAt:Date.now()});
-      if (creatorUid) await db.ref(`notifications/${creatorUid}/campaign_rejected_${id}`).set({type:'campaign_rejected',message:`Your campaign was rejected. Reason: ${reason}${escrow>0?' Escrow was returned to your wallet.':''}`,createdAt:Date.now(),read:false});
-      await writeAudit(actor,'reject_campaign','campaign',id,reason,{status:item.status,totalEscrowLocked:escrow},{status:'rejected',refunded:escrow});
-      return res.json({ok:true,status:'rejected',refunded:escrow});
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+
+    if (!id || !['approve', 'reject'].includes(decision)) {
+      throw new Error('Invalid campaign review request.');
     }
-    await itemRef.update({status:'active',reviewedAt:Date.now(),reviewedBy:actor.uid});
+
+    if (decision === 'reject' && !reason) {
+      throw new Error('A rejection reason is required.');
+    }
+
+    const itemRef = db.ref(`${node}/${id}`);
+    const now = Date.now();
+
+    // Atomically claim approval or rejection.
+    // Cancellation uses the same item transaction, so only one decision wins.
+    const claim = await itemRef.transaction(current => {
+      if (!current) return;
+
+      const expectedType = decision === 'reject'
+        ? 'admin_reject'
+        : 'admin_approve';
+
+      // Allow the same decision to resume after an interrupted request.
+      if (
+        current.status === (decision === 'reject' ? 'rejected' : 'active') &&
+        current.decisionType === expectedType
+      ) {
+        return current;
+      }
+
+      // Only items awaiting review can receive a new decision.
+      if (!['pending', 'review'].includes(current.status)) {
+        return;
+      }
+
+      return {
+        ...current,
+        status: decision === 'reject' ? 'rejected' : 'active',
+        decisionType: expectedType,
+        decisionAt: now,
+        reviewedAt: now,
+        reviewedBy: actor.uid,
+        ...(decision === 'reject' ? { rejectionReason: reason } : {})
+      };
+    });
+
+    if (!claim.committed || !claim.snapshot.exists()) {
+      throw new Error('This campaign has already been processed by another request.');
+    }
+
+    const item = claim.snapshot.val();
     const creatorUid = String(item.creatorId || item.userId || '');
-    if (creatorUid) await db.ref(`notifications/${creatorUid}`).push({type:'campaign_approved',message:'Your Promote campaign is now live.',createdAt:Date.now(),read:false});
-    await writeAudit(actor,'approve_campaign','campaign',id,'',{status:item.status},{status:'active'});
-    return res.json({ok:true,status:'active'});
-  } catch (e) { return adminResponseError(res, e); }
+
+    if (decision === 'reject') {
+      const escrow = Math.max(0, Number(item.totalEscrowLocked || 0));
+
+      if (escrow > 0 && creatorUid) {
+        // Same refund claim used by owner cancellation.
+        await db.ref(`users/${creatorUid}`).transaction(user => {
+          if (user === null) return user;
+
+          const claims = user.adminRefundClaims || {};
+
+          if (claims[`campaign_${id}`]) {
+            return user;
+          }
+
+          user.walletBalance = Number(user.walletBalance || 0) + escrow;
+          claims[`campaign_${id}`] = {
+            amount: escrow,
+            at: Date.now()
+          };
+          user.adminRefundClaims = claims;
+
+          return user;
+        }).then(async refund => {
+          if (!refund.committed || !refund.snapshot.exists()) {
+            throw new Error('Campaign escrow refund could not be committed. Retry the review.');
+          }
+        });
+
+        // Always write the ledger, including on retry.
+        await db.ref(`walletLedger/${creatorUid}/campaign_refund_${id}`).set({
+          type: 'campaign_refund',
+          direction: 'credit',
+          amount: escrow,
+          reference: id,
+          description: 'Refund for rejected Promote campaign',
+          status: 'completed',
+          createdAt: Date.now(),
+          adminUid: actor.uid
+        });
+      }
+
+      // Clear escrow only after the refund and ledger have completed.
+      await itemRef.update({
+        totalEscrowLocked: 0,
+        escrowReleasedAt: Date.now()
+      });
+
+      if (creatorUid) {
+        await db.ref(`notifications/${creatorUid}/campaign_rejected_${id}`).set({
+          type: 'campaign_rejected',
+          message: `Your campaign was rejected. Reason: ${reason}${escrow > 0 ? ' Escrow was returned to your wallet.' : ''}`,
+          createdAt: Date.now(),
+          read: false
+        });
+      }
+
+      await writeAudit(
+        actor,
+        'reject_campaign',
+        'campaign',
+        id,
+        reason,
+        { status: item.status, totalEscrowLocked: escrow },
+        { status: 'rejected', refunded: escrow }
+      );
+
+      return res.json({
+        ok: true,
+        status: 'rejected',
+        refunded: escrow
+      });
+    }
+
+    if (creatorUid) {
+      await db.ref(`notifications/${creatorUid}/campaign_approved_${id}`).set({
+        type: 'campaign_approved',
+        message: 'Your Promote campaign is now live.',
+        createdAt: Date.now(),
+        read: false
+      });
+    }
+
+    await writeAudit(
+      actor,
+      'approve_campaign',
+      'campaign',
+      id,
+      '',
+      { status: item.status },
+      { status: 'active' }
+    );
+
+    return res.json({ ok: true, status: 'active' });
+
+  } catch (e) {
+    return adminResponseError(res, e);
+  }
 });
-app.post('/api/admin/campus/review', async (req, res) => {
-  try {
-    const actor = await requireAdmin(req, 'campus'); const uid = String(req.body?.uid || '').trim();
-    const decision = req.body?.decision; const reason = String(req.body?.reason || '').trim().slice(0,500);
-    if (!uid || !['approve','reject'].includes(decision)) throw new Error('Invalid campus review request.');
-    const status = decision === 'approve' ? 'approved' : 'rejected'; const patch = {status, reviewedAt:Date.now(), reviewedBy:actor.uid};
-    if (decision === 'reject') patch.rejectionReason = reason || 'Verification details could not be confirmed.';
-    await db.ref(`campusVerifications/${uid}`).update(patch);
-    await db.ref(`users/${uid}/campusVerification`).update(patch);
-    await db.ref(`notifications/${uid}`).push({type:'campus_verification',message:decision === 'approve' ? 'Your Campus Hub verification has been approved.' : `Your Campus Hub verification was declined. ${patch.rejectionReason}`,createdAt:Date.now(),read:false});
-    await writeAudit(actor, 'review_campus_verification', 'campusVerification', uid, reason, null, patch);
-    return res.json({ok:true,status});
-  } catch (e) { return adminResponseError(res, e); }
-});
+
 app.post('/api/admin/support/resolve', async (req, res) => {
   try {
     const actor = await requireAdmin(req, 'support'); const id = String(req.body?.id || '').trim();
