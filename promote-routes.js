@@ -132,7 +132,20 @@ export default function registerPromote({ app, admin, db, authenticatedUid }) {
         try {
           if (itemRef) await itemRef.remove().catch(() => {});
           await creditBack(uid, total, `promote_failed_${requestId}`);
-          if (claimRef) await claimRef.update({ state: 'refunded' }).catch(() => {});
+
+await db.ref(`walletLedger/${uid}/promote_failed_refund_${requestId}`).set({
+  type: 'promote_refund',
+  direction: 'credit',
+  amount: total,
+  reference: itemRef?.key || requestId,
+  description: 'Refund for failed Promote submission',
+  status: 'completed',
+  createdAt: Date.now()
+});
+
+if (claimRef) {
+  await claimRef.update({ state: 'refunded' }).catch(() => {});
+}
         } catch (re) { console.error('Promote rollback failed:', re); }
       }
       return respondError(res, e);
