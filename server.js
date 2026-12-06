@@ -1929,20 +1929,7 @@ payload={
   creatorAvatar:"favicon.png",
   createdByAdmin:true,
   status:"active",
-  createdAt:now,
-  updatedAt:now,
-  totalSlots:slots,
-  reward,
-  platformBudget:external?0:required,
-  customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0
-};
-    } else if (type === 'watch_ad') {
-      const reward=Number(p.rewardPerView), slots=Math.floor(Number(p.totalSlots));
-      if (!Number.isFinite(reward) || reward<10 || !Number.isInteger(slots) || slots<1 || slots>100000) throw new Error('Invalid sponsored ad reward or target viewers.');
-      if (!/^https?:\/\//i.test(String(p.videoUrl||'')) || !/^https?:\/\//i.test(String(p.actionLink||''))) throw new Error('Video and action links must be valid http(s) URLs.');
-      const required=reward*slots; const external=p.isExternalCustomerCampaign===true;
-      if (external && (String(p.customerName||'').trim().length<2 || Number(p.customerPaymentReceived)<required)) throw new Error('External customer payment must cover the complete ad budget.');
-      node='adminAds'; payload={...p,title,creatorId:actor.uid,creatorName:actor.name,createdByAdmin:true,status:'active',createdAt:now,updatedAt:now,totalSlots:slots,rewardPerView:reward,platformBudget:external?0:required,customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0};
+  createdAt:now,node='adminAds'; payload={...p,title,creatorId:actor.uid,creatorName:actor.name,createdByAdmin:true,status:'active',createdAt:now,updatedAt:now,totalSlots:slots,rewardPerView:reward,platformBudget:external?0:required,customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0};
     } else if (type === 'job') {
       const budget=Number(p.budget); if (!Number.isFinite(budget)||budget<0 || String(p.description||'').trim().length<10 || String(p.location||'').trim().length<2) throw new Error('Job description, location or budget is invalid.');
       node='jobs'; payload={...p,title,posterId:actor.uid,posterName:actor.name,createdByAdmin:true,status:'open',createdAt:now,updatedAt:now};
