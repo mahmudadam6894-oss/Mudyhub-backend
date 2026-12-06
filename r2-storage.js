@@ -52,3 +52,36 @@ export async function headObject(key) {
 export async function deleteObject(key) {
     await s3().send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
 }
+
+// Download a private R2 object into a Node.js stream.
+export async function getObjectStream(key) {
+    const result = await s3().send(
+        new GetObjectCommand({
+            Bucket: bucket,
+            Key: key
+        })
+    );
+
+    if (!result.Body) {
+        throw new Error("The original video could not be read from storage.");
+    }
+
+    return result.Body;
+}
+
+// Save a processed video back into private R2 storage.
+export async function putProcessedVideo(key, body, contentLength) {
+    await s3().send(
+        new PutObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            Body: body,
+            ContentLength: contentLength,
+            ContentType: "video/mp4"
+        })
+    );
+
+    return key;
+            }
+    
+
