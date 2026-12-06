@@ -1920,7 +1920,22 @@ app.post('/api/admin/publish', async (req, res) => {
       if (!/^https?:\/\//i.test(String(p.targetUrl||'')) || String(p.instructions||'').trim().length<20) throw new Error('Campaign URL or instructions are invalid.');
       const required=reward*slots; const external=p.isExternalCustomerCampaign===true;
       if (external && (String(p.customerName||'').trim().length<2 || Number(p.customerPaymentReceived)<required)) throw new Error('External customer payment must cover the complete campaign budget.');
-      node='campaigns'; payload={...p,title,creatorId:actor.uid,creatorName:actor.name,createdByAdmin:true,status:'active',createdAt:now,updatedAt:now,totalSlots:slots,reward,platformBudget:external?0:required,customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0};
+      node='campaigns';
+payload={
+  ...p,
+  title,
+  creatorId:"",
+  creatorName:"MudyHub",
+  creatorAvatar:"favicon.png",
+  createdByAdmin:true,
+  status:"active",
+  createdAt:now,
+  updatedAt:now,
+  totalSlots:slots,
+  reward,
+  platformBudget:external?0:required,
+  customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0
+};
     } else if (type === 'watch_ad') {
       const reward=Number(p.rewardPerView), slots=Math.floor(Number(p.totalSlots));
       if (!Number.isFinite(reward) || reward<10 || !Number.isInteger(slots) || slots<1 || slots>100000) throw new Error('Invalid sponsored ad reward or target viewers.');
