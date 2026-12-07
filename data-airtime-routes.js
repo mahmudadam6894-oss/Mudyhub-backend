@@ -1,5 +1,6 @@
 
 import crypto from 'crypto';
+import { sendPush } from './push.js';
 
 const MELE_BASE_URL = 'https://api.meledata.ng/api/v1/developer';
 const ALLOWED_NETWORKS = new Set(['MTN', 'AIRTEL', 'GLO', '9MOBILE']);
@@ -11,6 +12,30 @@ const ORDER_ID_PATTERN = /^vtu_[a-f0-9]{32}$/;
 const now = () => Date.now();
 const isNaira = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 const fail = (status, message) => Object.assign(new Error(message), { status });
+const maskPhone = p => { const s = String(p || ''); return s.length >= 8 ? `${s.slice(0, 4)}***${s.slice(-4)}` : s; };
+const naira = n => `₦${Number(n || 0).toLocaleString('en-NG')}`;
+
+// AUDIT: customer notification, written by the backend only. The key makes it one-time per outcome
+// (a retry or repeated status check cannot send it twice). Never throws: a failed notice must not affect money.
+async function notifyOnce(db, uid, key, { type, title, message }) {
+  try {
+    if (!uid || !key) return;
+    const ref = db.ref(`notifications/${uid}/${key}`);
+    const tx = await ref.transaction(cur => (cur ? undefined : {
+      type, title, message, link: type === 'wallet_security' ? 'settings.html' : 'airtime.html', read: false, createdAt: now()
+    }));
+    if (tx.committed) sendPush(uid, title, message, type === 'wallet_security' ? '/settings' : '/airtime');
+  } catch (e) {
+    console.error('[DATA-AIRTIME] notify failed:', e?.message);
+  }
+}
+const orderNote = (o, outcome) => {
+  const type = o.kind === 'data' ? 'data_purchase' : 'airtime_purchase';
+  const what = `${o.description} to ${maskPhone(o.phone)}`;
+  if (outcome === 'done') return { type, title: o.kind === 'data' ? 'Data delivered' : 'Airtime sent', message: `${what} was delivered. ${naira(o.customerAmount)} charged.` };
+  if (outcome === 'pending') return { type, title: 'Purchase being confirmed', message: `${naira(o.customerAmount)} was held for ${what}. We will update you once it is confirmed.` };
+  return { type, title: 'Purchase refunded', message: `${what} could not be completed. ${naira(o.customerAmount)} is back in your wallet.` };
+};
 const sha256 = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 
 function safeEqual(a, b) {
@@ -140,7 +165,7 @@ async function verifyWalletPin(db, uid, pin) {
   }
 
   if (!safeEqual(sha256(pin), user.pinHash)) {
-    await attemptsRef.transaction(current => {
+    const lockTx = await attemptsRef.transaction(current => {
       const c = current || {};
       const lockExpired = Number(c.lockedUntil || 0) > 0 && Number(c.lockedUntil) <= now();
       const count = (lockExpired ? 0 : Number(c.count || 0)) + 1;
@@ -151,6 +176,16 @@ async function verifyWalletPin(db, uid, pin) {
 
       return { count, lockedUntil: 0, updatedAt: now() };
     });
+
+    const lockedUntil = Number(lockTx?.snapshot?.val()?.lockedUntil || 0);
+
+    if (lockedUntil > now()) {
+      await notifyOnce(db, uid, `pinlock_${lockedUntil}`, {
+        type: 'wallet_security',
+        title: 'Wallet locked for 15 minutes',
+        message: `${MAX_PIN_ATTEMPTS} wrong PIN attempts. Purchases are paused for 15 minutes. If this was not you, change your password.`
+      });
+    }
 
     throw fail(401, 'Incorrect Wallet PIN.');
   }
@@ -554,7 +589,8 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 
         await Promise.allSettled([
           db.ref(`users/${uid}/transactions/${id}`).update({ status: 'pending' }),
-          idempotencyRef.update({ state: 'pending' })
+          idempotencyRef.update({ state: 'pending' }),
+          notifyOnce(db, uid, `${id}_pending`, orderNote({ kind, description, phone, customerAmount }, 'pending'))
         ]);
 
         return res.status(202).json({
@@ -593,7 +629,8 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
             providerReference: providerRef
           }),
 
-          idempotencyRef.update({ state: 'completed' })
+          idempotencyRef.update({ state: 'completed' }),
+          notifyOnce(db, uid, `${id}_done`, orderNote({ kind, description, phone, customerAmount }, 'done'))
         ]);
 
         return res.json({
@@ -621,6 +658,8 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         });
 
         const refunded = await refundOnce(db, uid, orderRef, message);
+
+        if (refunded) await notifyOnce(db, uid, `${id}_refund`, orderNote({ kind, description, phone, customerAmount }, 'refund'));
 
         await idempotencyRef.update({
           state: refunded ? 'refunded' : 'failed'
@@ -654,7 +693,8 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
           providerReference: providerRef
         }),
 
-        idempotencyRef.update({ state: 'pending' })
+        idempotencyRef.update({ state: 'pending' }),
+        notifyOnce(db, uid, `${id}_pending`, orderNote({ kind, description, phone, customerAmount }, 'pending'))
       ]);
 
       return res.status(202).json({
@@ -810,6 +850,55 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
         ok: false,
         error: error.message || 'Could not load data plans.'
       });
+    }
+  });
+
+  // ==========================================================================
+  // AUDIT: WALLET PIN SET / CHANGE (moved from the browser so the backend can verify the
+  // current PIN with lockout and tell the customer when the PIN changes)
+  // ==========================================================================
+  app.post('/api/data-airtime/pin', async (req, res) => {
+    try {
+      const uid = await authenticatedUid(req);
+      const newPin = String(req.body?.newPin || '').trim();
+      const currentPin = String(req.body?.currentPin || '').trim();
+
+      if (!/^\d{4}$/.test(newPin)) {
+        return res.status(400).json({ ok: false, error: 'New PIN must be exactly 4 digits.' });
+      }
+
+      const user = (await db.ref(`users/${uid}`).once('value')).val();
+
+      if (!user) return res.status(404).json({ ok: false, error: 'User account was not found.' });
+
+      if (user.banned === true || user.status === 'banned') {
+        return res.status(403).json({ ok: false, error: 'Your account is restricted.' });
+      }
+
+      const hadPin = !!user.pinHash;
+
+      if (hadPin) {
+        if (!/^\d{4}$/.test(currentPin)) {
+          return res.status(400).json({ ok: false, error: 'Enter your current PIN to change it.' });
+        }
+
+        await verifyWalletPin(db, uid, currentPin);
+      }
+
+      await db.ref(`users/${uid}`).update({ pinHash: sha256(newPin), pinFailedAttempts: 0, pinLockedUntil: 0 });
+      await db.ref(`walletPinAttempts/${uid}`).remove().catch(() => {});
+
+      await notifyOnce(db, uid, `pinchange_${now()}`, {
+        type: 'wallet_security',
+        title: hadPin ? 'Wallet PIN changed' : 'Wallet PIN set',
+        message: 'If this was not you, change your password and contact support now.'
+      });
+
+      return res.json({ ok: true, message: 'Wallet PIN saved.' });
+    } catch (error) {
+      const status = error.status || (error.message === 'Unauthorized' ? 401 : 500);
+      if (status === 500) console.error('[DATA-AIRTIME] PIN route error:', error);
+      return res.status(status).json({ ok: false, error: status === 500 ? 'Could not save your PIN.' : error.message });
     }
   });
 
@@ -1147,7 +1236,9 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
 
                   db.ref(`dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`).update({
                     state: 'completed'
-                  })
+                  }),
+
+                  notifyOnce(db, uid, `${order.id}_done`, orderNote(order, 'done'))
                 ]);
 
                 order.status = 'completed';
@@ -1165,6 +1256,8 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
                 });
 
                 const refunded = await refundOnce(db, uid, orderRef, message);
+
+                if (refunded) await notifyOnce(db, uid, `${order.id}_refund`, orderNote(order, 'refund'));
 
                 await db.ref(
                   `dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`
