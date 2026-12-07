@@ -73,9 +73,10 @@ function normalizeStatus(payload) {
   const nested = payload?.data?.status;
   const raw = nested !== undefined && nested !== null ? nested : payload?.status;
 
-  if (raw === true) {
-    return nested === undefined || nested === null ? 'success' : 'pending';
-  }
+  // AUDIT FIX: MELE returns HTTP 200 + top-level status:true for "accepted" as well as "delivered"
+  // (docs: "200 OK = Transaction Successful or Processing"). Success is only ever the explicit
+  // data.status word ("success"/"delivered"), so a bare true must stay pending.
+  if (raw === true) return 'pending';
 
   const value = String(raw ?? '').toLowerCase();
 
@@ -311,6 +312,18 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         return res.status(400).json({
           ok: false,
           error: 'A valid idempotencyKey (8–100 characters) is required.'
+        });
+      }
+
+      // AUDIT FIX: refuse BEFORE any money moves if the provider is not configured correctly.
+      // Previously this error surfaced after the wallet was debited and was misreported as "pending".
+      try {
+        providerKey();
+      } catch (configError) {
+        console.error('[DATA-AIRTIME] Provider configuration error:', configError.message);
+        return res.status(503).json({
+          ok: false,
+          error: 'This service is temporarily unavailable. You have not been charged. Please try again later.'
         });
       }
 
@@ -1003,6 +1016,8 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
       return res.json({
         ok: true,
         mode: requestedMode,
+        // AUDIT FIX: admin.js reads this flag; this route is Super Admin only, so profit may be shown.
+        canSeeProfit: true,
         summary,
         networks,
         transactions
@@ -1090,7 +1105,11 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
         });
       }
 
-      if (order.status === 'pending' && order.providerReference) {
+      // AUDIT FIX: an order stuck in 'processing' (server restarted after the debit) older than 2 minutes
+      // is also checked with the provider. It is only completed/refunded when MELE itself confirms the outcome.
+      const staleProcessing = order.status === 'processing' && now() - Number(order.createdAt || 0) > 120000;
+
+      if ((order.status === 'pending' || staleProcessing) && order.providerReference) {
         const ref = encodeURIComponent(order.providerReference);
 
         const statusPath = order.kind === 'data'
@@ -1098,7 +1117,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
           : (
               process.env.MELE_AIRTIME_STATUS_PATH
                 ? `${String(process.env.MELE_AIRTIME_STATUS_PATH).trim()}${ref}`
-                : null
+                : `/airtime/status?ref=${ref}` // AUDIT FIX: documented MELE airtime status endpoint
             );
 
         if (statusPath) {

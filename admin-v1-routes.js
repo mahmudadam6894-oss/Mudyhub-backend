@@ -2220,9 +2220,16 @@ export default function registerAdminV1({
     await Promise.all(uids.map(async uid => { users[uid] = (await val(`users/${uid}`)) || {}; }));
 
     // Same sender number and amount twice within a day is flagged for the admin to look at closely.
+    // AUDIT FIX: the waiting list is also compared with recently CREDITED requests (before, only waiting ones were compared,
+    // so a repeat of an already paid transfer was never flagged).
+    let compare = rows;
+    if (wanted === 'pending') {
+      const paid = await db.ref(CASH_NODE).orderByChild('status').equalTo('credited').limitToLast(100).once('value');
+      compare = rows.concat(Object.values(paid.val() || {}).filter(r => r && r.id));
+    }
     const items = rows.map(r => {
       const u = users[r.uid] || {};
-      const twin = rows.some(o => o.id !== r.id && o.senderPhone === r.senderPhone && o.amount === r.amount &&
+      const twin = compare.some(o => o.id !== r.id && o.senderPhone === r.senderPhone && o.amount === r.amount &&
         Math.abs(Number(o.createdAt || 0) - Number(r.createdAt || 0)) < 24 * 60 * 60 * 1000);
       return {
         id: r.id, uid: r.uid,
@@ -2249,6 +2256,8 @@ export default function registerAdminV1({
     const ref = db.ref(`${CASH_NODE}/${id}`);
     const initial = await val(`${CASH_NODE}/${id}`);
     if (!initial) throw new Error('Request not found.');
+    // AUDIT FIX: nobody (including a Super Admin) may credit their own Airtime to Cash request.
+    if (initial.uid === actor.uid) throw new Error('You cannot approve your own Airtime to Cash request. Ask another admin.');
     if (initial.status === 'credited') return { status: 'credited', alreadyCredited: true, credited: Number(initial.creditedAmount || 0) };
 
     const claimedAmount = Number(initial.amount);
@@ -2328,10 +2337,17 @@ export default function registerAdminV1({
     const reason = requireReason(b.reason, 5);
     const ref = db.ref(`${CASH_NODE}/${id}`);
     const stamp = Date.now();
+    // AUDIT FIX: a request abandoned in "processing" for 2+ minutes (same rule as the approve takeover) can now be
+    // rejected, but never if its wallet credit was already made.
+    const existing = await val(`${CASH_NODE}/${id}`);
+    if (existing && existing.uid && await val(`users/${existing.uid}/adminRefundClaims/airtimecash_${id}`)) {
+      throw new Error('The wallet for this request was already credited, so it cannot be rejected. Open it and press Credit to finish it.');
+    }
     const result = await ref.transaction(cur => {
       if (cur === null) return cur; // first pass has no data yet: Firebase retries with the real value
-      if (cur.status !== 'pending') return;
-      return { ...cur, status: 'rejected', rejectReason: reason, reviewedBy: actor.uid, reviewedByName: clean(actor.name || 'Admin', 80), reviewedAt: stamp, updatedAt: stamp };
+      const abandoned = cur.status === 'processing' && stamp - Number(cur.processingAt || 0) > 120000;
+      if (cur.status !== 'pending' && !abandoned) return;
+      return { ...cur, status: 'rejected', processingBy: null, processingAt: null, rejectReason: reason, reviewedBy: actor.uid, reviewedByName: clean(actor.name || 'Admin', 80), reviewedAt: stamp, updatedAt: stamp };
     });
     if (!result.committed) {
       const cur = await val(`${CASH_NODE}/${id}`);

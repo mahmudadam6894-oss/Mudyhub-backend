@@ -1553,7 +1553,7 @@ app.post("/api/auth/complete-registration", async (req, res) => {
 // =====================================================================
 // ADMIN AUTHORIZATION + AUDIT — all privileged actions are server-checked
 // =====================================================================
-const ADMIN_MODULES = new Set(['tasks', 'campaigns', 'withdrawals', 'campus', 'support', 'verification', 'moderation', 'trueConnection', 'business']);
+const ADMIN_MODULES = new Set(['tasks', 'campaigns', 'withdrawals', 'campus', 'support', 'verification', 'moderation', 'trueConnection', 'business', 'airtimeCash']); // AUDIT: airtimeCash added so a Normal Admin can be assigned Airtime to Cash. dataAirtime (sales) stays Super Admin only.
 async function requireAdmin(req, permission = null) {
   const uid = await authenticatedUid(req);
   const authUser = await admin.auth().getUser(uid).catch(() => null);
