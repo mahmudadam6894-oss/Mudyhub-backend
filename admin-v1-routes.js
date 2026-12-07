@@ -2396,4 +2396,70 @@ export default function registerAdminV1({
     return { settings: await readCashSettings() };
   });
 
+
+  // ---------- Rules test console (Super Admin only; temporary test accounts) ----------
+  const RT = { user: 'rulestest_user', admin: 'rulestest_admin', super: 'rulestest_super', other: 'rulestest_other' };
+  const rtSuper = async req => {
+    const actor = await requireAdmin(req);
+    if (actor.role !== 'super_admin') throw new Error('Forbidden');
+    return actor;
+  };
+  const rtCleanup = async () => {
+    const updates = { [`admins/${RT.admin}`]: null, [`admins/${RT.super}`]: null };
+    Object.values(RT).forEach(uid => { updates[`users/${uid}`] = null; });
+    await db.ref().update(updates);
+    await Promise.all(Object.values(RT).map(uid => admin.auth().deleteUser(uid).catch(() => {})));
+  };
+
+  route('/api/admin/rules-test/session', async req => {
+    const actor = await rtSuper(req);
+    await rtCleanup();
+    const now = Date.now();
+    await db.ref().update({
+      [`admins/${RT.admin}`]: { role: 'normal_admin', status: 'active', name: 'Rules test admin', permissions: { support: true }, rulesTest: true, createdAt: now },
+      [`admins/${RT.super}`]: { role: 'super_admin', status: 'active', name: 'Rules test super admin', rulesTest: true, createdAt: now },
+      [`users/${RT.user}`]: { fullName: 'Rules test user', username: RT.user, joinedAt: now },
+      [`users/${RT.other}`]: { fullName: 'Rules test other', username: RT.other, joinedAt: now }
+    });
+    const accounts = {};
+    for (const r of ['user', 'admin', 'super']) accounts[r] = { uid: RT[r], token: await admin.auth().createCustomToken(RT[r]) };
+    await writeAudit(actor, 'rules_test_start', 'platform', 'rules-test', 'Rules test console started');
+    return { accounts, other: RT.other };
+  });
+
+  route('/api/admin/rules-test/cleanup', async req => {
+    const actor = await rtSuper(req);
+    await rtCleanup();
+    await writeAudit(actor, 'rules_test_cleanup', 'platform', 'rules-test', 'Rules test accounts removed');
+    return {};
+  });
+
+  route('/api/admin/rules-test/lookup', async (req, b) => {
+    const actor = await rtSuper(req);
+    const q = clean(b.query, 200);
+    if (!q) throw new Error('Enter an email, username or uid.');
+    let user = null;
+    if (q.indexOf('@') > 0) {
+      user = await admin.auth().getUserByEmail(q).catch(() => null);
+    } else {
+      user = await admin.auth().getUser(q).catch(() => null);
+      if (!user) {
+        const uname = q.toLowerCase().replace(/^@/, '');
+        if (/^[a-z0-9_]{3,24}$/.test(uname)) {
+          const uid = await val(`usernameIndex/${uname}`);
+          if (typeof uid === 'string') user = await admin.auth().getUser(uid).catch(() => null);
+        }
+      }
+    }
+    if (!user) throw new Error('No account found for that email, username or uid.');
+    const raw = await val(`admins/${user.uid}`);
+    const rec = raw && raw !== true ? raw : null;
+    await writeAudit(actor, 'rules_test_lookup', 'user', user.uid, 'Rules test account lookup');
+    return {
+      uid: user.uid, email: user.email || null, disabled: !!user.disabled,
+      role: raw === true ? 'super_admin' : (rec && rec.role) || null,
+      status: (rec && rec.status) || null, permissions: (rec && rec.permissions) || {}
+    };
+  });
+
 }
