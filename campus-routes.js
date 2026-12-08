@@ -174,8 +174,40 @@ async function callGroq({ systemPrompt, messages, model, jsonMode = false, maxTo
 // -----------------------------------------------------
 // /api/generate — AI CHAT
 // -----------------------------------------------------
+// Limits that protect the shared Groq token allowance
+const CHAT_MAX_PROMPT_CHARS = 4000;
+const CHAT_MAX_HISTORY_MESSAGES = 12;
+const CHAT_MAX_HISTORY_CHARS = 6000;
+const CHAT_MAX_PER_MINUTE = 6;           // per user
+const chatHits = new Map();              // uid -> recent request times (resets on restart)
+
+function chatAllowed(uid) {
+  const now = Date.now();
+  const recent = (chatHits.get(uid) || []).filter(t => now - t < 60000);
+  const allowed = recent.length < CHAT_MAX_PER_MINUTE;
+  if (allowed) recent.push(now);
+  chatHits.set(uid, recent);
+  return allowed;
+}
+
+// Keep only the newest messages that fit the budget
+function trimHistory(history) {
+  const kept = [];
+  let chars = 0;
+  if (!Array.isArray(history)) return kept;
+  for (const h of history.slice(-CHAT_MAX_HISTORY_MESSAGES).reverse()) {
+    if (!h || typeof h.text !== "string" || !h.text.trim()) continue;
+    if (chars + h.text.length > CHAT_MAX_HISTORY_CHARS) break;
+    chars += h.text.length;
+    const role = (h.role === "model" || h.role === "assistant") ? "assistant" : "user";
+    kept.unshift({ role, content: h.text });
+  }
+  return kept;
+}
+
 app.post('/api/generate', async (req, res) => {
-  try { const uid = await authenticatedUid(req); const userSnap = await db.ref(`users/${uid}`).once('value'); const u = userSnap.val(); if (!u || u.banned === true || u.status === 'banned') return res.status(403).json({ response: 'Your account is not permitted to use this service.' }); }
+  let uid;
+  try { uid = await authenticatedUid(req); const userSnap = await db.ref(`users/${uid}`).once('value'); const u = userSnap.val(); if (!u || u.banned === true || u.status === 'banned') return res.status(403).json({ response: 'Your account is not permitted to use this service.' }); }
   catch (_) { return res.status(401).json({ response: 'Please sign in to use Mudy AI.' }); }
   if (!process.env.GROQ_API_KEY) {
     return res.status(500).json({ response: "Server misconfiguration: GROQ_API_KEY is not set." });
@@ -186,6 +218,12 @@ app.post('/api/generate', async (req, res) => {
   if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
     return res.status(400).json({ response: "Error: No prompt provided." });
   }
+  if (prompt.length > CHAT_MAX_PROMPT_CHARS) {
+    return res.status(400).json({ response: "Your message is too long. Please shorten it." });
+  }
+  if (!chatAllowed(uid)) {
+    return res.status(429).json({ response: "You're sending messages too fast. Wait a minute and try again." });
+  }
 
   const selectedMode = (mode === "platform") ? "platform" : "campus";
   let systemPrompt = SYSTEM_PROMPTS[selectedMode];
@@ -194,14 +232,7 @@ app.post('/api/generate', async (req, res) => {
     systemPrompt += `\n\nSEARCH MODE IS ON: Be extra thorough. Cite specific Nigerian campus context.`;
   }
 
-  const messages = [];
-  if (Array.isArray(history) && history.length > 0) {
-    history.forEach(h => {
-      if (!h || typeof h.text !== "string" || !h.text.trim()) return;
-      const role = (h.role === "model" || h.role === "assistant") ? "assistant" : "user";
-      messages.push({ role, content: h.text });
-    });
-  }
+  const messages = trimHistory(history);
 
   if (imageBase64) {
     if (typeof imageBase64 !== "string" || imageBase64.length > MAX_IMAGE_BASE64_LENGTH) {
@@ -236,11 +267,11 @@ app.post('/api/generate', async (req, res) => {
     });
   } catch (error) {
     console.error("Backend Error:", error);
-    let userMsg = error.message || "An unexpected error occurred.";
-    if (userMsg.toLowerCase().includes("rate limit") || userMsg.includes("429")) {
-      userMsg = "Mudy AI is busy right now. Please try again in a moment.";
-    }
-    res.status(500).json({ response: `Backend Error: ${userMsg}` });
+    // The full error stays in the Render logs; users get a plain message
+    const busy = /rate limit|429|tokens per minute/i.test(error.message || "");
+    res.status(busy ? 429 : 500).json({
+      response: busy ? "Mudy AI is busy right now. Please try again in a moment." : "Mudy AI couldn't reply. Please try again."
+    });
   }
 });
 
