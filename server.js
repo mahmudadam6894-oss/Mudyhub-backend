@@ -892,55 +892,229 @@ app.post("/api/recover-topups", async (req, res) => {
     return res.json({ success: true, credited, total });
   } catch (error) { return res.status(error.status || (error.message === "Unauthorized" ? 401 : 500)).json({ error: error.message || "Could not check payments." }); }
 });
-// --- B. WITHDRAWAL: atomic request reservation, no fee, manual payout review ---
+// =====================================================================
+// PAYOUT ACCOUNT: one saved bank account per user.
+// The full account number lives only in payoutAccounts/{uid} (server-only). The browser only ever receives the last 4 digits.
+// Changing or removing the account needs the wallet PIN, is logged, and notifies the user.
+// =====================================================================
+const PAYOUT_BANKS = [
+  ["999992", "OPay"], ["999991", "PalmPay"], ["50515", "Moniepoint"], ["50211", "Kuda Bank"], ["51318", "FairMoney"],
+  ["044", "Access Bank"], ["058", "Guaranty Trust Bank (GTBank)"], ["011", "First Bank of Nigeria"], ["057", "Zenith Bank"],
+  ["033", "United Bank for Africa (UBA)"], ["070", "Fidelity Bank"], ["035", "Wema Bank / ALAT"], ["221", "Stanbic IBTC Bank"],
+  ["232", "Sterling Bank"], ["032", "Union Bank"], ["050", "Ecobank Nigeria"], ["214", "FCMB"], ["076", "Polaris Bank"],
+  ["082", "Keystone Bank"], ["101", "Providus Bank"], ["301", "Jaiz Bank"], ["215", "Unity Bank"], ["030", "Heritage Bank"]
+];
+const PAYOUT_BANK_MAP = new Map(PAYOUT_BANKS);
+const cleanHolderName = v => String(v || "").replace(/[^\p{L}\p{M}\s.'\-]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+const payoutAccountView = a => a ? {
+  bankCode: a.bankCode, bankName: a.bankName, last4: String(a.accountNumber || "").slice(-4),
+  accountName: a.accountName, nameVerified: a.nameVerified === true, updatedAt: Number(a.updatedAt || 0)
+} : null;
+
+// Asks Paystack who owns an account number. Never blocks the user if Paystack cannot answer.
+//  verified    -> Paystack returned the real account name
+//  invalid     -> (live mode only) Paystack says this bank/number pair does not exist
+//  unavailable -> could not check (test mode, Paystack down, timeout): the user types the name and we mark it "not verified"
+async function resolveBankAccount(accountNumber, bankCode) {
+  const keys = paystackKeys();
+  if (!keys.secretKey) return { status: "unavailable" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const r = await fetch(`https://api.paystack.co/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`,
+      { headers: { Authorization: `Bearer ${keys.secretKey}` }, signal: controller.signal });
+    const j = await r.json().catch(() => ({}));
+    const name = cleanHolderName(j?.data?.account_name);
+    if (r.ok && j?.status && name) return { status: "verified", accountName: name };
+    if (r.status === 422) return { status: keys.mode === "live" ? "invalid" : "unavailable" };
+    return { status: "unavailable" };
+  } catch (_) { return { status: "unavailable" }; }
+  finally { clearTimeout(timer); }
+}
+
+// Account-name lookups are limited so the route cannot be used to scan account numbers.
+const resolveThrottle = new Map();
+function resolveAllowed(uid) {
+  const now = Date.now();
+  const recent = (resolveThrottle.get(uid) || []).filter(t => now - t < 10 * 60 * 1000);
+  if (recent.length >= 10) { resolveThrottle.set(uid, recent); return false; }
+  recent.push(now); resolveThrottle.set(uid, recent);
+  if (resolveThrottle.size > 5000) resolveThrottle.clear();
+  return true;
+}
+
+// Shared by save / remove / withdraw so all of them use the same PIN counter and lockout.
+// Returns null when the PIN is correct, otherwise { status, error, code }.
+async function checkWalletPin(uid, user, pin) {
+  if (!/^\d{4}$/.test(String(pin ?? ""))) return { status: 400, error: "Valid 4-digit PIN required." };
+  if (!user.pinHash) return { status: 400, error: "No wallet PIN set. Please set one in Settings.", code: "NO_PIN" };
+  const pinRef = db.ref(`pinAttempts/${uid}`);
+  const pinState = (await pinRef.once("value")).val() || {};
+  if (Number(pinState.lockedUntil) > Date.now()) {
+    const mins = Math.ceil((Number(pinState.lockedUntil) - Date.now()) / 60000);
+    return { status: 429, error: `Too many wrong PIN attempts. Try again in ${mins} minute${mins === 1 ? "" : "s"}.`, code: "PIN_LOCKED" };
+  }
+  const entered = Buffer.from(crypto.createHash("sha256").update(String(pin)).digest("hex"));
+  const stored = Buffer.from(String(user.pinHash));
+  if (entered.length === stored.length && crypto.timingSafeEqual(entered, stored)) {
+    if (pinState.fails || pinState.lockedUntil) await pinRef.remove().catch(() => {});
+    return null;
+  }
+  const failed = await pinRef.transaction(cur => {
+    const now = Date.now();
+    const base = cur && !(Number(cur.lockedUntil) && Number(cur.lockedUntil) <= now) ? cur : {};
+    const fails = Number(base.fails || 0) + 1;
+    return fails >= PIN_MAX_FAILS ? { fails: 0, lastFailAt: now, lockedUntil: now + PIN_LOCK_MS } : { fails, lastFailAt: now };
+  });
+  const st = failed.snapshot.val() || {};
+  if (Number(st.lockedUntil) > Date.now()) return { status: 429, error: "Too many wrong PIN attempts. Withdrawals are locked for 15 minutes.", code: "PIN_LOCKED" };
+  const left = Math.max(0, PIN_MAX_FAILS - Number(st.fails || 0));
+  return { status: 401, error: `Incorrect Wallet PIN. ${left} attempt${left === 1 ? "" : "s"} left.`, code: "BAD_PIN" };
+}
+
+// Loads the user and blocks banned / frozen / unverified accounts. Used by the routes that change the payout account.
+async function loadActiveWalletUser(uid) {
+  const user = (await db.ref(`users/${uid}`).once("value")).val();
+  if (!user) { const e = new Error("User not found."); e.status = 404; throw e; }
+  const authUser = await admin.auth().getUser(uid);
+  if (!authUser.emailVerified) { const e = new Error("Verify your email address before changing payout details."); e.status = 403; throw e; }
+  if (user.banned === true || user.status === "banned" || user.walletFrozen === true) { const e = new Error("Your account or wallet is restricted. Contact support."); e.status = 403; throw e; }
+  return user;
+}
+const payoutErr = (res, error, fallback) => res.status(error.status || (error.message === "Unauthorized" ? 401 : 500)).json({ error: error.message || fallback });
+
+app.get("/api/payout-account", async (req, res) => {
+  try {
+    const uid = await authenticatedUid(req);
+    const [accSnap, pinSnap, settings] = await Promise.all([db.ref(`payoutAccounts/${uid}`).once("value"), db.ref(`users/${uid}/pinHash`).once("value"), walletSettings()]);
+    const account = accSnap.val();
+    const cooldownHours = Number(settings.payoutChangeCooldownHours) || 0;
+    const cooldownUntil = account && account.changedAt && cooldownHours > 0 ? Number(account.changedAt) + cooldownHours * 3600000 : 0;
+    return res.json({
+      success: true, account: payoutAccountView(account), hasPin: !!pinSnap.val(),
+      banks: PAYOUT_BANKS.map(([code, name]) => ({ code, name })),
+      minWithdrawal: Math.max(1, Number(settings.minWithdrawal) || 1),
+      walletPaused: settings.emergencyLock === true || settings.walletOpsPaused === true,
+      cooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : 0
+    });
+  } catch (error) { return payoutErr(res, error, "Could not load payout account."); }
+});
+
+app.post("/api/payout-account/resolve", async (req, res) => {
+  try {
+    const uid = await authenticatedUid(req);
+    const bankCode = String(req.body?.bankCode || ""), accountNumber = String(req.body?.accountNumber || "");
+    if (!PAYOUT_BANK_MAP.has(bankCode)) return res.status(400).json({ error: "Select a bank." });
+    if (!/^\d{10}$/.test(accountNumber)) return res.status(400).json({ error: "Account number must be 10 digits." });
+    if (!resolveAllowed(uid)) return res.status(429).json({ error: "Too many account checks. Please wait a few minutes." });
+    return res.json({ success: true, ...(await resolveBankAccount(accountNumber, bankCode)) });
+  } catch (error) { return payoutErr(res, error, "Could not check this account."); }
+});
+
+app.post("/api/payout-account/save", async (req, res) => {
+  try {
+    const uid = await authenticatedUid(req);
+    const bankCode = String(req.body?.bankCode || ""), accountNumber = String(req.body?.accountNumber || "");
+    if (!PAYOUT_BANK_MAP.has(bankCode)) return res.status(400).json({ error: "Select a bank." });
+    if (!/^\d{10}$/.test(accountNumber)) return res.status(400).json({ error: "Account number must be 10 digits." });
+    assertWalletOpen(await walletSettings());
+    const user = await loadActiveWalletUser(uid);
+    const pinProblem = await checkWalletPin(uid, user, req.body?.pin);
+    if (pinProblem) return res.status(pinProblem.status).json({ error: pinProblem.error, code: pinProblem.code });
+
+    // The server decides the account name: Paystack's answer wins, the typed name is only a fallback.
+    const lookup = await resolveBankAccount(accountNumber, bankCode);
+    if (lookup.status === "invalid") return res.status(400).json({ error: "We could not find this account. Check the bank and account number." });
+    let accountName = lookup.status === "verified" ? lookup.accountName : cleanHolderName(req.body?.accountName);
+    if (!accountName || accountName.length < 3) return res.status(400).json({ error: "Enter the account holder name exactly as it appears on your bank account." });
+
+    const accRef = db.ref(`payoutAccounts/${uid}`);
+    const before = (await accRef.once("value")).val();
+    const now = Date.now();
+    const bankName = PAYOUT_BANK_MAP.get(bankCode);
+    const sameAccount = before && before.bankCode === bankCode && before.accountNumber === accountNumber;
+    const record = {
+      bankCode, bankName, accountNumber, accountName, nameVerified: lookup.status === "verified",
+      createdAt: before?.createdAt || now, updatedAt: now,
+      // changedAt starts the optional security cooldown. It is set only when an existing account is replaced.
+      ...(before && !sameAccount ? { changedAt: now } : (before?.changedAt ? { changedAt: before.changedAt } : {}))
+    };
+    await accRef.set(record);
+    await db.ref(`payoutAccountHistory/${uid}`).push({
+      action: !before ? "added" : (sameAccount ? "updated" : "changed"), at: now, bankName, last4: accountNumber.slice(-4), nameVerified: record.nameVerified,
+      ...(before ? { fromBank: before.bankName || "", fromLast4: String(before.accountNumber || "").slice(-4) } : {})
+    }).catch(e => console.error("Payout history write failed:", e));
+    await db.ref(`notifications/${uid}`).push({
+      type: "payout_account", createdAt: now, read: false,
+      message: `Your payout account was ${!before ? "added" : "changed"}: ${bankName} ending ${accountNumber.slice(-4)}. If this was not you, contact support immediately.`
+    }).catch(e => console.error("Payout notification failed:", e));
+    return res.json({ success: true, account: payoutAccountView(record) });
+  } catch (error) { console.error("Payout account save error:", error); return payoutErr(res, error, "Could not save payout account."); }
+});
+
+app.post("/api/payout-account/remove", async (req, res) => {
+  try {
+    const uid = await authenticatedUid(req);
+    assertWalletOpen(await walletSettings());
+    const user = await loadActiveWalletUser(uid);
+    const pinProblem = await checkWalletPin(uid, user, req.body?.pin);
+    if (pinProblem) return res.status(pinProblem.status).json({ error: pinProblem.error, code: pinProblem.code });
+    const accRef = db.ref(`payoutAccounts/${uid}`);
+    const before = (await accRef.once("value")).val();
+    if (!before) return res.json({ success: true, account: null });
+    await accRef.remove();
+    const now = Date.now();
+    await db.ref(`payoutAccountHistory/${uid}`).push({ action: "removed", at: now, bankName: before.bankName || "", last4: String(before.accountNumber || "").slice(-4) }).catch(() => {});
+    await db.ref(`notifications/${uid}`).push({
+      type: "payout_account", createdAt: now, read: false,
+      message: `Your payout account (${before.bankName || "bank"} ending ${String(before.accountNumber || "").slice(-4)}) was removed. If this was not you, contact support immediately.`
+    }).catch(() => {});
+    return res.json({ success: true, account: null });
+  } catch (error) { console.error("Payout account remove error:", error); return payoutErr(res, error, "Could not remove payout account."); }
+});
+
+// --- B. WITHDRAWAL: saved payout account, atomic reservation, no fee, manual payout review ---
+// The browser sends only { amount, pin, idempotencyKey }. The destination is ALWAYS the saved payout account,
+// so a stolen session or a typo can never send money to a different account at withdrawal time.
 app.post("/api/withdraw", async (req, res) => {
-  let uid = null, requestRef = null, ledgerRef = null, walletRef = null, deducted = false;
+  let uid = null, requestRef = null, ledgerRef = null, walletRef = null, deducted = false, idemRef = null, idemDone = false;
   let withdrawAmount = 0;
   try {
     uid = await authenticatedUid(req);
-    const { amount, bankCode, bankName, accountNumber, accountName, pin } = req.body || {};
+    const { amount, pin } = req.body || {};
+    const idemKey = /^[A-Za-z0-9_-]{8,64}$/.test(String(req.body?.idempotencyKey || "")) ? String(req.body.idempotencyKey) : null;
     withdrawAmount = Number(amount);
     if (!Number.isSafeInteger(withdrawAmount) || withdrawAmount < 1) return res.status(400).json({ error: "Enter a valid whole-naira withdrawal amount." });
-    if (!pin || !/^\d{4}$/.test(pin)) return res.status(400).json({ error: "Valid 4-digit PIN required." });
-    if (!bankCode || !bankName) return res.status(400).json({ error: "Select a bank." });
-    if (!/^\d{10}$/.test(String(accountNumber || ""))) return res.status(400).json({ error: "Account number must be 10 digits." });
-    if (!accountName || String(accountName).trim().length < 3) return res.status(400).json({ error: "Enter account holder name." });
+    if (!/^\d{4}$/.test(String(pin ?? ""))) return res.status(400).json({ error: "Valid 4-digit PIN required." });
+
     const settings = await walletSettings();
     assertWalletOpen(settings);
     const minWithdrawal = Math.max(1, Number(settings.minWithdrawal) || 1);
     if (withdrawAmount < minWithdrawal) return res.status(400).json({ error: `Minimum withdrawal is ₦${minWithdrawal.toLocaleString()}.` });
 
-    const userRef = db.ref(`users/${uid}`);
-    const userSnap = await userRef.once("value");
-    const user = userSnap.val();
-    if (!user) return res.status(404).json({ error: "User not found." });
-    const authUser = await admin.auth().getUser(uid);
-    if (!authUser.emailVerified) return res.status(403).json({ error: "Verify your email address before requesting a withdrawal." });
-    if (user.banned === true || user.status === 'banned' || user.walletFrozen === true) return res.status(403).json({ error: "Your account or wallet is restricted. Contact support." });
-    if (!user.pinHash) return res.status(400).json({ error: "No wallet PIN set. Please set one in Settings." });
-    // PIN lockout: 5 wrong tries locks withdrawals for 15 minutes (counter lives in a server-only node).
-    const pinRef = db.ref(`pinAttempts/${uid}`);
-    const pinState = (await pinRef.once("value")).val() || {};
-    if (Number(pinState.lockedUntil) > Date.now()) {
-      const mins = Math.ceil((Number(pinState.lockedUntil) - Date.now()) / 60000);
-      return res.status(429).json({ error: `Too many wrong PIN attempts. Try again in ${mins} minute${mins === 1 ? "" : "s"}.` });
+    const user = await loadActiveWalletUser(uid).catch(e => { if (e.message.startsWith("Verify your email")) e.message = "Verify your email address before requesting a withdrawal."; throw e; });
+    const pinProblem = await checkWalletPin(uid, user, pin);
+    if (pinProblem) return res.status(pinProblem.status).json({ error: pinProblem.error, code: pinProblem.code });
+
+    const account = (await db.ref(`payoutAccounts/${uid}`).once("value")).val();
+    if (!account || !account.accountNumber || !account.bankCode) return res.status(400).json({ error: "Add your bank account before withdrawing.", code: "NO_PAYOUT_ACCOUNT" });
+    const cooldownHours = Number(settings.payoutChangeCooldownHours) || 0;
+    if (cooldownHours > 0 && account.changedAt && Date.now() < Number(account.changedAt) + cooldownHours * 3600000) {
+      const hoursLeft = Math.ceil((Number(account.changedAt) + cooldownHours * 3600000 - Date.now()) / 3600000);
+      return res.status(403).json({ error: `Your payout account was changed recently. For your security, withdrawals unlock in about ${hoursLeft} hour${hoursLeft === 1 ? "" : "s"}.`, code: "ACCOUNT_COOLDOWN" });
     }
-    const enteredHash = Buffer.from(crypto.createHash("sha256").update(pin).digest("hex"));
-    const storedHash = Buffer.from(String(user.pinHash));
-    const pinOk = enteredHash.length === storedHash.length && crypto.timingSafeEqual(enteredHash, storedHash);
-    if (!pinOk) {
-      const failed = await pinRef.transaction(cur => {
-        const now = Date.now();
-        const base = cur && !(Number(cur.lockedUntil) && Number(cur.lockedUntil) <= now) ? cur : {};
-        const fails = Number(base.fails || 0) + 1;
-        return fails >= PIN_MAX_FAILS ? { fails: 0, lastFailAt: now, lockedUntil: now + PIN_LOCK_MS } : { fails, lastFailAt: now };
-      });
-      const st = failed.snapshot.val() || {};
-      if (Number(st.lockedUntil) > Date.now()) return res.status(429).json({ error: "Too many wrong PIN attempts. Withdrawals are locked for 15 minutes." });
-      const left = Math.max(0, PIN_MAX_FAILS - Number(st.fails || 0));
-      return res.status(401).json({ error: `Incorrect Wallet PIN. ${left} attempt${left === 1 ? "" : "s"} left.` });
+
+    // Idempotency: if the phone lost network after sending, a retry with the same key returns the original request instead of withdrawing twice.
+    if (idemKey) {
+      idemRef = db.ref(`withdrawalIdem/${uid}/${idemKey}`);
+      const claim = await idemRef.transaction(cur => cur ? undefined : { at: Date.now(), state: "processing" });
+      if (!claim.committed) {
+        idemRef = null;
+        const prev = claim.snapshot.val() || {};
+        if (prev.requestId) return res.json({ success: true, duplicate: true, requestId: prev.requestId, message: "Withdrawal request already submitted." });
+        return res.status(409).json({ error: "This request is already being processed. Check your history in a moment." });
+      }
     }
-    if (pinState.fails || pinState.lockedUntil) await pinRef.remove().catch(() => {});
 
     requestRef = db.ref("withdrawalRequests").push();
     ledgerRef = db.ref(`walletLedger/${uid}`).push();
@@ -949,8 +1123,8 @@ app.post("/api/withdraw", async (req, res) => {
     // Create a durable reservation record before touching the balance.
     await requestRef.set({
       id: requestRef.key, uid, userId: uid, amount: withdrawAmount, fee: 0, netAmount: withdrawAmount,
-      mode: paystackMode(), bank: String(bankName), bankName: String(bankName), bankCode: String(bankCode),
-      accountNumber: String(accountNumber), accountName: String(accountName).trim(),
+      mode: paystackMode(), bank: String(account.bankName), bankName: String(account.bankName), bankCode: String(account.bankCode),
+      accountNumber: String(account.accountNumber), accountName: String(account.accountName), accountNameVerified: account.nameVerified === true,
       status: "creating", payoutStatus: "not_paid", payoutNotice: "No bank payout has occurred.",
       createdAt: admin.database.ServerValue.TIMESTAMP, timestamp: Date.now(), ledgerId: ledgerRef.key
     });
@@ -968,6 +1142,7 @@ app.post("/api/withdraw", async (req, res) => {
     });
     if (!result.committed || !canDebit) {
       await requestRef.remove();
+      if (idemRef) { await idemRef.remove().catch(() => {}); idemRef = null; }
       return res.status(400).json({ error: "Insufficient available wallet balance." });
     }
     deducted = true;
@@ -977,15 +1152,20 @@ app.post("/api/withdraw", async (req, res) => {
       ledgerRef.set({ id: ledgerRef.key, type: "withdrawal", direction: "debit", amount: withdrawAmount, reference: requestRef.key, description: "Withdrawal request — funds reserved", status: "pending", createdAt: now }),
       db.ref(`users/${uid}/transactions/${requestRef.key}`).set({ type: "withdrawal", direction: "debit", amount: withdrawAmount, reference: requestRef.key, description: "Withdrawal request — funds reserved", status: "pending", fee: 0, createdAt: now })
     ]);
+    if (idemRef) { await idemRef.update({ requestId: requestRef.key, state: "done" }).catch(() => {}); idemDone = true; }
     // The request is already safely recorded, so a failed notification must never roll the withdrawal back.
     try {
       await db.ref(`notifications/${uid}`).push({
         type: "withdrawal_requested", amount: withdrawAmount,
-        message: `Withdrawal request of ₦${withdrawAmount.toLocaleString()} submitted for admin review. No bank payout has yet occurred.`,
+        message: `Withdrawal request of ₦${withdrawAmount.toLocaleString()} to ${account.bankName} ending ${String(account.accountNumber).slice(-4)} submitted for admin review. No bank payout has yet occurred.`,
         createdAt: now, read: false
       });
     } catch (notifyError) { console.error("Withdrawal notification failed:", notifyError); }
-    return res.json({ success: true, requestId: requestRef.key, newBalance: Number(result.snapshot.val()), fee: 0, message: "Withdrawal request submitted. Funds are reserved while admin reviews it." });
+    return res.json({
+      success: true, requestId: requestRef.key, newBalance: Number(result.snapshot.val()), fee: 0,
+      account: { bankName: account.bankName, last4: String(account.accountNumber).slice(-4), accountName: account.accountName },
+      message: "Withdrawal request submitted. Funds are reserved while admin reviews it."
+    });
   } catch (error) {
     console.error("Withdraw Error:", error);
     // If any post-debit write failed, restore the user's balance and remove the incomplete request.
@@ -995,6 +1175,7 @@ app.post("/api/withdraw", async (req, res) => {
     if (requestRef) await requestRef.remove().catch(() => {});
     if (ledgerRef) await ledgerRef.remove().catch(() => {});
     if (requestRef && uid) await db.ref(`users/${uid}/transactions/${requestRef.key}`).remove().catch(() => {});
+    if (idemRef && !idemDone) await idemRef.remove().catch(() => {});
     return res.status(error.status || (error.message === "Unauthorized" ? 401 : 500)).json({ error: error.message || "Withdrawal request failed." });
   }
 });
