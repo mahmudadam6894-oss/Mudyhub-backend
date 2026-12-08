@@ -687,15 +687,29 @@ app.post('/api/admin/publish', async (req, res) => {
       const required=reward*slots; const external=p.isExternalCustomerCampaign===true;
       if (external && (String(p.customerName||'').trim().length<2 || Number(p.customerPaymentReceived)<required)) throw new Error('External customer payment must cover the complete campaign budget.');
       node='campaigns';
-payload={
-  ...p,
-  title,
-  creatorId:"",
-  creatorName:"MudyHub",
-  creatorAvatar:"favicon.png",
-  createdByAdmin:true,
-  status:"active",
-  createdAt:now,node='adminAds'; payload={...p,title,creatorId:actor.uid,creatorName:actor.name,createdByAdmin:true,status:'active',createdAt:now,updatedAt:now,totalSlots:slots,rewardPerView:reward,platformBudget:external?0:required,customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0};
+      payload={
+        ...p,
+        title,
+        creatorId:"",
+        creatorName:"MudyHub",
+        creatorAvatar:"favicon.png",
+        createdByAdmin:true,
+        status:"active",
+        createdAt:now,
+        updatedAt:now,
+        totalSlots:slots,
+        completedSlots:0,
+        reward,
+        platformBudget:external?0:required,
+        customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0
+      };
+    } else if (type === 'ad' || type === 'sponsored_ad' || type === 'sponsoredAd' || type === 'adminAds') {
+      const reward=Number(p.reward), slots=Math.floor(Number(p.totalSlots));
+      if (!Number.isFinite(reward) || reward < 20 || !Number.isInteger(slots) || slots<1 || slots>100000) throw new Error('Invalid ad reward or target slots.');
+      if (!/^https?:\/\//i.test(String(p.targetUrl||''))) throw new Error('Ad URL is invalid.');
+      const required=reward*slots; const external=p.isExternalCustomerCampaign===true;
+      if (external && (String(p.customerName||'').trim().length<2 || Number(p.customerPaymentReceived)<required)) throw new Error('External customer payment must cover the complete ad budget.');
+      node='adminAds'; payload={...p,title,creatorId:actor.uid,creatorName:actor.name,createdByAdmin:true,status:'active',createdAt:now,updatedAt:now,totalSlots:slots,rewardPerView:reward,platformBudget:external?0:required,customerOutstanding:external?Math.max(0,required-Number(p.customerPaymentReceived)):0};
     } else if (type === 'job') {
       const budget=Number(p.budget); if (!Number.isFinite(budget)||budget<0 || String(p.description||'').trim().length<10 || String(p.location||'').trim().length<2) throw new Error('Job description, location or budget is invalid.');
       node='jobs'; payload={...p,title,posterId:actor.uid,posterName:actor.name,createdByAdmin:true,status:'open',createdAt:now,updatedAt:now};
