@@ -20,6 +20,19 @@ import { presignRead, headObject, deleteObject, r2Configured } from './r2-storag
 //   chatMembers/tc_{id}, userChats/{uid}/tc_{id}   created on mutual acceptance, removed on close
 
 export default function registerTrueConnection({ app, admin, db, authenticatedUid, requireAdmin, writeAudit }) {
+  // Master switch: member endpoints stay closed unless platformSettings/trueConnectionEnabled is exactly true.
+  // Data export and delete stay open so members can always take their data out. Admin moderation routes are separate.
+  app.use('/api/tc', async (req, res, next) => {
+    try {
+      if (req.method === 'OPTIONS') return next();
+      if (req.path === '/data/export' || req.path === '/data/delete') return next();
+      const on = (await db.ref('platformSettings/trueConnectionEnabled').once('value')).val();
+      if (on === true) return next();
+      return res.status(503).json({ ok: false, disabled: true, error: 'True Connection is not open yet.' });
+    } catch (e) {
+      return res.status(503).json({ ok: false, disabled: true, error: 'True Connection is not available right now.' });
+    }
+  });
   const RULES_VERSION = 'v1';
   const BANDS = ['18-24', '25-34', '35+'];
   const MOODS = ['happy', 'sad'];
@@ -163,7 +176,8 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     const user = await val(`users/${uid}`);
     if (!user || user.banned === true || user.walletFrozen === true) return null;
     // Checked on every request: if identity approval is removed, access stops straight away.
-    if (user.identityStatus !== 'approved') return null;
+    const vApp = await val(`verificationApplications/${uid}`);
+    if (user.identityStatus !== 'approved' || !vApp || vApp.status !== 'approved') return null;
     return e;
   }
   async function requireEligible(uid) {
@@ -192,12 +206,13 @@ export default function registerTrueConnection({ app, admin, db, authenticatedUi
     const authRecord = await admin.auth().getUser(uid).catch(() => null);
     if (!authRecord || authRecord.disabled) fail(403, 'Your account is unavailable.');
     if (!authRecord.emailVerified) fail(403, 'Verify your email address before joining True Connection.');
-    const verified = user.identityStatus === 'approved';
+    const identityRecord = await val(`verificationApplications/${uid}`);
+    // The server-written verification record is the source of truth. Fields on users/{uid} are not trusted for this.
+    const verified = user.identityStatus === 'approved' && !!identityRecord && identityRecord.status === 'approved';
     if (REQUIRE_VERIFIED && !verified) fail(403, 'Complete MudyHub account verification first (Profile → Verification), then come back.');
     if (existing && existing.approval === 'rejected') fail(403, 'Your True Connection application was not approved. Contact Support if you think this is a mistake.');
     // The age band comes only from the approved identity check. Nothing typed here is trusted.
-    const identityRecord = await val(`verificationApplications/${uid}`);
-    const band = user.identityAgeBand || (identityRecord && identityRecord.dateOfBirth ? ageBandFromDob(identityRecord.dateOfBirth) : null);
+    const band = identityRecord ? (identityRecord.ageBand || (identityRecord.dateOfBirth ? ageBandFromDob(identityRecord.dateOfBirth) : null)) : null;
     if (band === 'minor') fail(403, 'True Connection is for adults aged 18 and above.');
     if (!BANDS.includes(band)) fail(403, 'Complete MudyHub identity verification first (Profile → Verification), then come back.');
     // Admin approval is on by default (platformSettings/trueConnectionRequiresApproval !== false).
