@@ -719,6 +719,16 @@ app.post('/api/admin/publish', async (req, res) => {
     return res.json({ok:true,id:ref.key,node});
   } catch (e) { return adminResponseError(res, e); }
 });
+// Rules Test: returns the live published database rules (Super Admin only) so the scanner can read them.
+app.get('/api/admin/rules-test/live-rules', async (req, res) => {
+  try {
+    const actor = await requireAdmin(req); if (actor.role !== 'super_admin') throw new Error('Forbidden');
+    if (typeof db.getRules !== 'function') throw new Error('This firebase-admin version cannot read the rules.');
+    const rules = String(await db.getRules());
+    await writeAudit(actor, 'rules_scan_read', 'platformSettings', 'rules', '', null, { bytes: rules.length });
+    return res.json({ ok: true, rules });
+  } catch (e) { return adminResponseError(res, e); }
+});
 
 // True Connection server routes: matching, eligibility, requests and moderation are server-only.
 registerTrueConnection({ app, admin, db, authenticatedUid, requireAdmin, writeAudit });
