@@ -12,6 +12,9 @@ import registerBusiness from './business-routes.js';
 import registerJobs from './jobs-routes.js';
 import registerVerification from './verification-routes.js';
 import registerStorage from './storage-routes.js';
+import registerRulesTest from './rules-test-routes.js';
+import registerReviews from './reviews-routes.js';
+import { ipLimiter } from './rate-limit.js';
 import registerProfile from './profile-routes.js';
 import registerFootball from './football-routes.js';
 import registerNews from "./news-routes.js";
@@ -23,6 +26,7 @@ import registerCampus from './campus-routes.js';
 
 dotenv.config();
 const app = express();
+app.set('trust proxy', 1);   // Render sits behind a proxy, so the real visitor address is used for limits
 
 
 // -----------------------------------------------------
@@ -63,7 +67,24 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-app.use(express.json({ limit: '50mb', verify: (req, _res, buf) => { if (req.originalUrl && req.originalUrl.startsWith('/api/paystack/webhook')) req.rawBody = buf; } }));
+// -----------------------------------------------------
+// RATE LIMITS (in memory, one server). Campus Wi-Fi shares one IP, so the whole-site limit is generous and
+// the strict ones count each signed-in session separately.
+// -----------------------------------------------------
+app.use(ipLimiter({ name: 'all', max: 1500, windowMs: 60 * 1000 }));
+app.use('/api/files/upload-link', ipLimiter({ name: 'upload-link', max: 60, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/files/trim-video', ipLimiter({ name: 'trim', max: 10, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/reviews/submit', ipLimiter({ name: 'reviews', max: 20, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/withdraw', ipLimiter({ name: 'withdraw', max: 10, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/create-topup-intent', ipLimiter({ name: 'topup-intent', max: 10, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/verify-topup', ipLimiter({ name: 'verify-topup', max: 20, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/auth/complete-registration', ipLimiter({ name: 'register', max: 20, windowMs: 60 * 1000, keyBy: 'token' }));
+
+// Request bodies: 5 MB everywhere. Only the Campus routes that carry photos (AI image question, SIWES report photos)
+// may be larger. The first parser to run wins, so the big-limit one is registered first and only for those two paths.
+app.use(['/api/generate', '/api/siwes'], express.json({ limit: '30mb' }));
+// The Paystack webhook needs the exact raw body to check its signature, so that is kept here.
+app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { if (req.originalUrl && req.originalUrl.startsWith('/api/paystack/webhook')) req.rawBody = buf; } }));
 
 
 // -----------------------------------------------------
@@ -108,15 +129,22 @@ function paystackKeys() {
     ? { mode, publicKey: pick(["PAYSTACK_LIVE_PUBLIC_KEY", "PAYSTACK_PUBLIC_KEY"], "pk_live_"), secretKey: pick(["PAYSTACK_LIVE_SECRET_KEY", "PAYSTACK_SECRET_KEY"], "sk_live_") }
     : { mode, publicKey: pick(["PAYSTACK_TEST_PUBLIC_KEY", "PAYSTACK_PUBLIC_KEY"], "pk_test_"), secretKey: pick(["PAYSTACK_TEST_SECRET_KEY", "PAYSTACK_SECRET_KEY"], "sk_test_") };
 }
+const recentlyBanned = new Map();   // uid -> time of ban (kept 1 hour, the life of a sign-in token)
 async function authenticatedUid(req) {
   const token = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : null;
   if (!token) throw new Error("Unauthorized");
+  let decoded;
   try {
-    const decoded = await admin.auth().verifyIdToken(token);
-    return decoded.uid;
+    decoded = await admin.auth().verifyIdToken(token);
   } catch (_) {
     throw new Error("Unauthorized");
   }
+  const bannedAt = recentlyBanned.get(decoded.uid);
+  if (bannedAt) {
+    if (Date.now() - bannedAt < 60 * 60 * 1000) throw new Error("Unauthorized");
+    recentlyBanned.delete(decoded.uid);
+  }
+  return decoded.uid;
 }
 // Wallet safety helpers: the admin "walletOpsPaused" / "emergencyLock" switches and the min/max settings are enforced here.
 async function walletSettings() {
@@ -355,6 +383,8 @@ app.post('/api/admin/user/ban', async (req, res) => {
     if (!snap.exists()) throw new Error('User not found.');
     const before = { banned: snap.val().banned === true, status: snap.val().status || 'active' };
     await userRef.update({ banned, status: banned ? 'banned' : 'active', bannedAt: banned ? Date.now() : null, bannedBy: banned ? actor.uid : null, banReason: banned ? (reason || 'Policy violation') : null });
+    if (banned) { recentlyBanned.set(uid, Date.now()); try { await admin.auth().revokeRefreshTokens(uid); } catch (_) {} }
+    else { recentlyBanned.delete(uid); }
     await writeAudit(actor, banned ? 'ban_user' : 'unban_user', 'user', uid, reason, before, { banned, status: banned ? 'banned' : 'active' });
     await db.ref(`notifications/${uid}`).push({ type: 'account_status', message: banned ? 'Your MudyHub account has been restricted. Contact support for assistance.' : 'Your MudyHub account restriction has been lifted.', createdAt: Date.now(), read: false });
     return res.json({ ok: true });
@@ -741,6 +771,8 @@ registerBusiness({ app, admin, db, authenticatedUid, requireAdmin, writeAudit })
 registerJobs({ app, admin, db, authenticatedUid });
 registerVerification({ app, admin, db, authenticatedUid, requireAdmin, writeAudit });
 registerStorage({ app, admin, db, authenticatedUid, requireAdmin });
+registerRulesTest({ app, admin, db, authenticatedUid, requireAdmin, writeAudit });
+registerReviews({ app, admin, db, authenticatedUid });
 registerProfile({ app, admin, db, authenticatedUid });
 registerFootball({ app, db, authenticatedUid });
 registerNews({ app, authenticatedUid });
