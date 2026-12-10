@@ -73,7 +73,8 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
     const reply = (res, e) => {
         const status = e.status || (e.message === "Unauthorized" ? 401 : 500);
         if (status === 500) console.error("[storage]", e);
-        return res.status(status).json({ error: status === 500 ? "Something went wrong. Please try again." : e.message });
+        const show = status !== 500 || e.expose;            // only messages written to be shown are shown
+        return res.status(status).json({ error: show ? e.message : "Something went wrong. Please try again." });
     };
     const ownerOf = key => (key.split("/")[1] || "");
     const ruleForKey = key => Object.values(RULES).find(r => r.prefix === key.split("/")[0]);
@@ -116,8 +117,28 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
     const checkConfigured = () => { if (!r2Configured()) throw fail(503, "File storage is not configured yet."); };
 
     // Open  https://YOUR-BACKEND/api/files/ping  in a phone browser to confirm the newest storage code is running.
-    app.get("/api/files/ping", (req, res) => {
-        res.json({ ok: true, build: "storage-2026-12-07", trimRoute: true, videoTools: !!ffmpegPath, storageConfigured: r2Configured() });
+    // Add ?deep=1 to also test the video tool, the temporary folder and the connection to storage (no secrets are shown).
+    app.get("/api/files/ping", async (req, res) => {
+        const out = { ok: true, build: "storage-2026-12-10", trimRoute: true, videoTools: !!ffmpegPath, storageConfigured: r2Configured() };
+        if (String(req.query?.deep || "") === "1") {
+            out.deep = {};
+            try {
+                out.deep.ffmpeg = await new Promise((resolve, reject) => {
+                    const c = spawn(ffmpegPath, ["-version"]);
+                    let t = ""; c.stdout.on("data", d => { t += d.toString(); });
+                    const timer = setTimeout(() => { c.kill("SIGKILL"); reject(new Error("timed out")); }, 5000);
+                    c.on("error", e => { clearTimeout(timer); reject(e); });
+                    c.on("close", code => { clearTimeout(timer); code === 0 ? resolve(t.split("\n")[0].slice(0, 60)) : reject(new Error("exit " + code)); });
+                });
+            } catch (e) { out.deep.ffmpeg = "FAILED: " + (e.code || e.message); out.ok = false; }
+            try { const d = await mkdtemp(join(tmpdir(), "mudyhub-ping-")); await rm(d, { recursive: true, force: true }); out.deep.tempFolder = "ok"; }
+            catch (e) { out.deep.tempFolder = "FAILED: " + (e.code || e.message); out.ok = false; }
+            try {
+                if (!r2Configured()) out.deep.storage = "not configured";
+                else { await headObject("posts/ping/00000000-0000-0000-0000-000000000000.mp4"); out.deep.storage = "ok"; }
+            } catch (e) { out.deep.storage = "FAILED: " + (e.name || e.message); out.ok = false; }
+        }
+        res.json(out);
     });
 
     // ---------- 1. upload link ----------
@@ -311,7 +332,11 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
                 if (settled) return;
                 settled = true; clearTimeout(timer);
                 if (code === 0) resolve();
-                else reject(new Error("Video processing failed: " + errorText.slice(-1500)));
+                else {
+                    const err = new Error("Video processing failed: " + errorText.slice(-1500));
+                    err.hint = (errorText.trim().split("\n").pop() || "").replace(/\/[^\s:]+/g, "<path>").slice(0, 140);
+                    reject(err);
+                }
             });
         });
     }
@@ -353,17 +378,28 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
             await acquireTrimSlot();
             hasSlot = true;
 
-            workDir = await mkdtemp(join(tmpdir(), "mudyhub-trim-"));
+            // Each step reports its own name if it fails, so a problem can be found without reading the server log.
+            const step = async (name, fn) => {
+                try { return await fn(); }
+                catch (e) {
+                    if (e && e.status) throw e;
+                    console.error(`[trim:${name}]`, e);
+                    const hint = e && (e.hint || e.code) ? ` (${String(e.hint || e.code).slice(0, 140)})` : "";
+                    throw Object.assign(fail(500, `Video processing stopped at the "${name}" step${hint}. Please try again.`), { expose: true });
+                }
+            };
+
+            workDir = await step("temp-folder", () => mkdtemp(join(tmpdir(), "mudyhub-trim-")));
             const inputPath = join(workDir, "original-video");
             const outputPath = join(workDir, "trimmed-video.mp4");
 
-            await pipeline(await getObjectStream(originalKey), createWriteStream(inputPath));
+            await step("download", async () => pipeline(await getObjectStream(originalKey), createWriteStream(inputPath)));
 
             // The finished video has to fit under 10 MB, so its bitrate is capped by its length.
-            await runFfmpeg(buildFfmpegArgs({
+            await step("convert", () => runFfmpeg(buildFfmpegArgs({
                 inputPath, outputPath, start, end, edit,
                 targetBytes: TARGET_OUTPUT_BYTES, maxBytes: 10 * MB
-            }));
+            })));
 
             const outputInfo = await stat(outputPath);
             if (!outputInfo.size || outputInfo.size > 10 * MB) {
@@ -371,7 +407,7 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
             }
 
             const newKey = `posts/${uid}/${crypto.randomUUID()}.mp4`;
-            await putProcessedVideo(newKey, createReadStream(outputPath), outputInfo.size);
+            await step("save", () => putProcessedVideo(newKey, createReadStream(outputPath), outputInfo.size));
 
             // The original is no longer needed. The app also asks to delete it, which is harmless to repeat.
             await deleteObject(originalKey).catch(() => {});
