@@ -33,16 +33,20 @@ export async function presignUpload(key, contentType, expiresSec = 300) {
     return getSignedUrl(s3(), new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: contentType }), { expiresIn: expiresSec });
 }
 
-// Link to view one file. Short-lived, so a copied link stops working quickly.
+// Link to view one file. Short-lived, so a copied link stops working.
 export async function presignRead(key, expiresSec = 300) {
     return getSignedUrl(s3(), new GetObjectCommand({ Bucket: bucket, Key: key }), { expiresIn: expiresSec });
 }
 
-// Size and type of an uploaded file, or null if it isn't there.
+// Size, type and age of an uploaded file, or null if it isn't there.
 export async function headObject(key) {
     try {
         const r = await s3().send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
-        return { size: Number(r.ContentLength || 0), contentType: r.ContentType || "" };
+        return {
+            size: Number(r.ContentLength || 0),
+            contentType: r.ContentType || "",
+            lastModified: r.LastModified ? new Date(r.LastModified).getTime() : 0
+        };
     } catch (e) {
         if (e.$metadata?.httpStatusCode === 404 || e.name === "NotFound") return null;
         throw e;
@@ -55,33 +59,19 @@ export async function deleteObject(key) {
 
 // Download a private R2 object into a Node.js stream.
 export async function getObjectStream(key) {
-    const result = await s3().send(
-        new GetObjectCommand({
-            Bucket: bucket,
-            Key: key
-        })
-    );
-
-    if (!result.Body) {
-        throw new Error("The original video could not be read from storage.");
-    }
-
+    const result = await s3().send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    if (!result.Body) throw new Error("The original video could not be read from storage.");
     return result.Body;
 }
 
 // Save a processed video back into private R2 storage.
 export async function putProcessedVideo(key, body, contentLength) {
-    await s3().send(
-        new PutObjectCommand({
-            Bucket: bucket,
-            Key: key,
-            Body: body,
-            ContentLength: contentLength,
-            ContentType: "video/mp4"
-        })
-    );
-
+    await s3().send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: body,
+        ContentLength: contentLength,
+        ContentType: "video/mp4"
+    }));
     return key;
-            }
-    
-
+}

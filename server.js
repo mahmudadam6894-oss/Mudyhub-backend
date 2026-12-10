@@ -12,7 +12,6 @@ import registerBusiness from './business-routes.js';
 import registerJobs from './jobs-routes.js';
 import registerVerification from './verification-routes.js';
 import registerStorage from './storage-routes.js';
-import registerRulesTest from './rules-test-routes.js';
 import registerReviews from './reviews-routes.js';
 import { ipLimiter } from './rate-limit.js';
 import registerProfile from './profile-routes.js';
@@ -75,16 +74,21 @@ app.use(ipLimiter({ name: 'all', max: 1500, windowMs: 60 * 1000 }));
 app.use('/api/files/upload-link', ipLimiter({ name: 'upload-link', max: 60, windowMs: 60 * 1000, keyBy: 'token' }));
 app.use('/api/files/trim-video', ipLimiter({ name: 'trim', max: 10, windowMs: 60 * 1000, keyBy: 'token' }));
 app.use('/api/reviews/submit', ipLimiter({ name: 'reviews', max: 20, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/generate', ipLimiter({ name: 'generate', max: 30, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/siwes', ipLimiter({ name: 'siwes', max: 10, windowMs: 60 * 1000, keyBy: 'token' }));
 app.use('/api/withdraw', ipLimiter({ name: 'withdraw', max: 10, windowMs: 60 * 1000, keyBy: 'token' }));
+app.use('/api/payout-account', ipLimiter({ name: 'payout-account', max: 30, windowMs: 60 * 1000, keyBy: 'token' }));
 app.use('/api/create-topup-intent', ipLimiter({ name: 'topup-intent', max: 10, windowMs: 60 * 1000, keyBy: 'token' }));
 app.use('/api/verify-topup', ipLimiter({ name: 'verify-topup', max: 20, windowMs: 60 * 1000, keyBy: 'token' }));
 app.use('/api/auth/complete-registration', ipLimiter({ name: 'register', max: 20, windowMs: 60 * 1000, keyBy: 'token' }));
 
-// Request bodies: 5 MB everywhere. Only the Campus routes that carry photos (AI image question, SIWES report photos)
-// may be larger. The first parser to run wins, so the big-limit one is registered first and only for those two paths.
-app.use(['/api/generate', '/api/siwes'], express.json({ limit: '30mb' }));
-// The Paystack webhook needs the exact raw body to check its signature, so that is kept here.
-app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { if (req.originalUrl && req.originalUrl.startsWith('/api/paystack/webhook')) req.rawBody = buf; } }));
+// Only the two campus routes that receive images may send big bodies, and only when signed in.
+// The Paystack webhook needs the exact raw body to check its signature, so that is kept for both.
+const keepRawBody = (req, _res, buf) => { if (req.originalUrl && req.originalUrl.startsWith('/api/paystack/webhook')) req.rawBody = buf; };
+const bigJson = express.json({ limit: '50mb', verify: keepRawBody });
+const normalJson = express.json({ limit: '5mb', verify: keepRawBody });
+const BIG_BODY_PATHS = new Set(['/api/generate', '/api/siwes']);
+app.use((req, res, next) => (BIG_BODY_PATHS.has(req.path) && req.headers.authorization ? bigJson : normalJson)(req, res, next));
 
 
 // -----------------------------------------------------
@@ -771,7 +775,6 @@ registerBusiness({ app, admin, db, authenticatedUid, requireAdmin, writeAudit })
 registerJobs({ app, admin, db, authenticatedUid });
 registerVerification({ app, admin, db, authenticatedUid, requireAdmin, writeAudit });
 registerStorage({ app, admin, db, authenticatedUid, requireAdmin });
-registerRulesTest({ app, admin, db, authenticatedUid, requireAdmin, writeAudit });
 registerReviews({ app, admin, db, authenticatedUid });
 registerProfile({ app, admin, db, authenticatedUid });
 registerFootball({ app, db, authenticatedUid });
@@ -1226,14 +1229,8 @@ app.post("/api/withdraw", async (req, res) => {
 // HEALTH CHECK
 // -----------------------------------------------------
 app.get('/health', (req, res) => {
-  res.json({
-    status: "ok",
-    groqKeyConfigured: !!process.env.GROQ_API_KEY,
-    firebaseAdminConfigured: !!process.env.FIREBASE_SERVICE_ACCOUNT,
-    models: campus.models,
-    modes: campus.modes,
-    features: { think: true, vision: true, search: true, siwes: true, miniBank: true }
-  });
+  // "build" lets you confirm from a phone browser which version is running. Nothing private is shown.
+  res.json({ status: "ok", build: "current-2026-12-09" });
 });
 
 
@@ -1241,10 +1238,18 @@ app.get('/', (req, res) => {
   res.send("MudyHub AI & Mini-Bank Server is Live!");
 });
 
+// Last stop for errors: always answer with JSON so the app can show a clear message.
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'That request is too large.' });
+  if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: 'The request could not be read.' });
+  if (err && /CORS/i.test(String(err.message || ''))) return res.status(403).json({ error: 'This website is not allowed to use the server.' });
+  console.error('[server]', err);
+  return res.status(500).json({ error: 'Something went wrong. Please try again.' });
+});
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
-  console.log(`Models:`, campus.models);
 });
 
 
