@@ -12,6 +12,11 @@ const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 // Pairgate plans are usable only when its key is set on the server.
 const isConnected = provider => provider === 'MELE' ||
   (provider === 'PAIRGATE' && !!String(process.env.PAIRGATE_API_KEY || '').trim());
+// Which provider sells airtime. Set AIRTIME_PROVIDER=PAIRGATE on Render to use Pairgate; otherwise MELE.
+const airtimeProvider = () =>
+  String(process.env.AIRTIME_PROVIDER || '').trim().toUpperCase() === 'PAIRGATE' && isConnected('PAIRGATE')
+    ? 'PAIRGATE'
+    : 'MELE';
 // Anything other than "live" is test mode (no real data is sent).
 const pairgateMode = () => String(process.env.PAIRGATE_MODE || 'test').toLowerCase() === 'live' ? 'live' : 'test';
 // A plan with no provider field is an existing MELE plan.
@@ -543,14 +548,22 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         }
 
         description = `${network} airtime ₦${amount}`;
+        provider = airtimeProvider();
 
-        // Verify this body format against MELE's airtime documentation before going live.
-        providerBody = {
-          network,
-          phone,
-          amount,
-          reference: providerRequestId
-        };
+        // MELE's airtime body format should still be verified against its documentation before going live.
+        providerBody = provider === 'PAIRGATE'
+          ? {
+              provider_id: network.toLowerCase(),
+              amount,
+              recipient: phone,
+              reference: providerRequestId
+            }
+          : {
+              network,
+              phone,
+              amount,
+              reference: providerRequestId
+            };
       }
 
       idempotencyRef = db.ref(`dataAirtimeIdempotency/${uid}/${idempotencyKey}`);
@@ -667,7 +680,7 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 
       try {
         providerResult = provider === 'PAIRGATE'
-          ? await pairgateRequest('/data/purchase', { body: providerBody, mode })
+          ? await pairgateRequest(kind === 'data' ? '/data/purchase' : '/airtime/purchase', { body: providerBody, mode })
           : await meleRequest(
               kind === 'data' ? '/data' : '/topup',
               { method: 'POST', body: providerBody }
@@ -1082,6 +1095,21 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
         throw new Error('Forbidden');
       }
 
+      if (String(req.query.provider || '').toLowerCase() === 'pairgate') {
+        const key = String(process.env.PAIRGATE_API_KEY || '').trim();
+        if (!key) throw new Error('Pairgate is not configured.');
+        const response = await fetch(`${PAIRGATE_BASE_URL}/wallet/balance`, {
+          headers: { Authorization: `Bearer ${key}`, 'Cache-Control': 'no-cache', Accept: 'application/json' },
+          signal: AbortSignal.timeout(15000)
+        });
+        const body = await response.json().catch(() => ({}));
+        const value = Number(body?.data?.balance);
+        if (!response.ok || body?.status !== 'success' || !Number.isFinite(value)) {
+          return res.status(502).json({ ok: false, error: 'Could not read the Pairgate balance.' });
+        }
+        return res.json({ ok: true, mode: pairgateMode(), balance: value, currency: body.data.currency || 'NGN' });
+      }
+
       const result = await meleRequest('/user');
 
       if (!result.response.ok) {
@@ -1168,6 +1196,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
       };
 
       const networks = {};
+      const providers = {};
       const transactions = [];
 
       for (const [uid, orders] of Object.entries(usersOrders)) {
@@ -1206,6 +1235,23 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
 
           networks[network].orders++;
 
+          // Sales per provider. Older orders have no provider field and came from MELE.
+          const providerName = String(order.provider || 'MELE').replace(/_(DATA|AIRTIME)$/, '').toUpperCase() || 'MELE';
+          if (!providers[providerName]) {
+            providers[providerName] = { orders: 0, completedOrders: 0, pendingOrders: 0, refundedOrders: 0, sales: 0, cost: 0, profit: 0 };
+          }
+          const pv = providers[providerName];
+          pv.orders++;
+          if (status === 'pending' || status === 'creating' || status === 'processing') pv.pendingOrders++;
+          if (status === 'refunded') pv.refundedOrders++;
+          if (status === 'completed') {
+            pv.completedOrders++;
+            if (mode === 'live' && validAmount) {
+              pv.sales += amount;
+              if (validCost) { pv.cost += cost; pv.profit += amount - cost; }
+            }
+          }
+
           if (status === 'completed') {
             summary.completedOrders++;
             networks[network].completedOrders++;
@@ -1242,6 +1288,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
             uid: String(order.uid || uid),
             kind,
             network,
+            provider: providerName,
             phone: String(order.phone || ''),
             description: String(order.description || ''),
             amount: validAmount ? amount : null,
@@ -1271,6 +1318,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
         canSeeProfit: true,
         summary,
         networks,
+        providers,
         transactions
       });
 
