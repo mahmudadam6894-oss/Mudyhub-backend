@@ -3,12 +3,19 @@ import crypto from 'crypto';
 import { sendPush } from './push.js';
 
 const MELE_BASE_URL = 'https://api.meledata.ng/api/v1/developer';
-const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 const ALLOWED_NETWORKS = new Set(['MTN', 'AIRTEL', 'GLO', '9MOBILE']);
 const NETWORK_IDS = { MTN: 1, GLO: 2, '9MOBILE': 3, AIRTEL: 4 };
 const MAX_PIN_ATTEMPTS = 5;
 const PIN_LOCK_MS = 15 * 60 * 1000;
 const ORDER_ID_PATTERN = /^vtu_[a-f0-9]{32}$/;
+const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
+// Pairgate plans are usable only when its key is set on the server.
+const isConnected = provider => provider === 'MELE' ||
+  (provider === 'PAIRGATE' && !!String(process.env.PAIRGATE_API_KEY || '').trim());
+// Anything other than "live" is test mode (no real data is sent).
+const pairgateMode = () => String(process.env.PAIRGATE_MODE || 'test').toLowerCase() === 'live' ? 'live' : 'test';
+// A plan with no provider field is an existing MELE plan.
+const planProvider = plan => String(plan?.provider || 'MELE').trim().toUpperCase();
 
 const now = () => Date.now();
 const isNaira = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
@@ -94,74 +101,71 @@ async function meleRequest(path, { method = 'GET', body, timeoutMs = 15000 } = {
     clearTimeout(timer);
   }
 }
-// ============================================================================
-// PAIRGATE API CONNECTION
-// Separate from MELE. Never use MELE credentials for Pairgate.
-// ============================================================================
-function pairgateApiKey() {
-  const key = String(process.env.PAIRGATE_API_KEY || '').trim();
 
-  if (!key) {
-    throw new Error('Pairgate API key is not configured.');
+// Turns Pairgate replies into the same shape the MELE flow already understands.
+// A refund happens only on a clear rejection; anything doubtful stays pending.
+function pairgateResult(httpStatus, body, mode, isStatusCheck) {
+  const data = body?.data || {};
+  const message = String(body?.message || data.message || '').slice(0, 240);
+  const reply = (status, code) => ({
+    mode,
+    response: { ok: code < 400, status: code },
+    payload: { status, message, data: { reference: data.reference_code || null } }
+  });
+
+  if (isStatusCheck) {
+    if (httpStatus !== 200 || body?.status !== 'success') return reply('pending', 502);
+    if (data.status === 'successful') return reply('success', 200);
+    if (data.status === 'failed') return reply('failed', 200);
+    return reply('pending', 200);
   }
 
-  return key;
+  if (httpStatus >= 500 || httpStatus === 408 || /duplicate/i.test(message)) return reply('pending', 202);
+  if (httpStatus >= 400 || body?.status === 'error') return reply('failed', 422);
+
+  if (data.test_mode === true) {
+    const result = reply('failed', 422);
+    result.payload.message = 'Pairgate test only. No data was sent.';
+    return result;
+  }
+
+  // "Successful & processing" means accepted, not yet delivered.
+  return reply('pending', 202);
 }
 
-async function pairgateRequest(path, {
-  method = 'GET',
-  body,
-  timeoutMs = 20000
-} = {}) {
-  const key = pairgateApiKey();
+async function pairgateRequest(path, { body, mode = pairgateMode() } = {}) {
+  const key = String(process.env.PAIRGATE_API_KEY || '').trim();
+  if (!key) throw new Error('PAIRGATE_API_KEY is not configured.');
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), 15000);
 
   try {
-    const response = await fetch(`${PAIRGATE_BASE_URL}${path}`, {
-      method,
+    const isStatusCheck = !body;
+    const prefix = !isStatusCheck && mode !== 'live' ? '/test' : '';
+    const response = await fetch(`${PAIRGATE_BASE_URL}${prefix}${path}`, {
+      method: body ? 'POST' : 'GET',
       headers: {
         Authorization: `Bearer ${key}`,
-        Accept: 'application/json',
         'Content-Type': 'application/json',
-        'Cache-Control': 'no-cache'
+        Accept: 'application/json'
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal
     });
 
-    const raw = await response.text();
-    let payload;
+    let payload = null;
+    try { payload = await response.json(); } catch { /* unreadable reply */ }
 
-    try {
-      payload = raw ? JSON.parse(raw) : {};
-    } catch {
-      payload = { raw: raw.slice(0, 500) };
-    }
+    // An unreadable success reply is doubtful, so it stays pending.
+    if (!payload && response.status < 400) return pairgateResult(502, {}, mode, isStatusCheck);
 
-    return { response, payload };
+    return pairgateResult(response.status, payload || {}, mode, isStatusCheck);
   } finally {
     clearTimeout(timer);
   }
 }
 
-function normalizePairgateStatus(payload) {
-  const value = String(
-    payload?.data?.status ??
-    payload?.status ??
-    ''
-  ).toLowerCase();
-
-  if (['successful', 'success', 'completed'].includes(value)) {
-    return 'success';
-  }
-
-  if (['failed', 'failure', 'error', 'rejected'].includes(value)) {
-    return 'failed';
-  }
-
-  return 'pending';
-}
 function normalizeStatus(payload) {
   const nested = payload?.data?.status;
   const raw = nested !== undefined && nested !== null ? nested : payload?.status;
@@ -437,6 +441,7 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
       let description;
       let providerPlanId = null;
       let providerCost = null;
+      let provider = 'MELE';
 
       const providerRequestId = `MH_${crypto.randomUUID().replace(/-/g, '')}`;
 
@@ -460,6 +465,14 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
           return res.status(503).json({
             ok: false,
             error: 'This plan is not fully configured yet. Please contact support.'
+          });
+        }
+
+        // Never send another provider's plan ID to MELE. This runs before any money moves.
+        if (!isConnected(planProvider(plan))) {
+          return res.status(503).json({
+            ok: false,
+            error: 'This plan is not available yet. You have not been charged.'
           });
         }
 
@@ -491,13 +504,21 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         customerAmount = Number(plan.sellingPrice);
         providerPlanId = Number(plan.providerPlanId);
         description = `${network} ${String(plan.name || 'Data bundle').slice(0, 80)}`;
+        provider = planProvider(plan);
 
-        providerBody = {
-          network: NETWORK_IDS[network],
-          phone,
-          plan: providerPlanId,
-          'request-id': providerRequestId
-        };
+        providerBody = provider === 'PAIRGATE'
+          ? {
+              provider_id: network.toLowerCase(),
+              plan_id: String(providerPlanId),
+              recipient: phone,
+              reference: providerRequestId
+            }
+          : {
+              network: NETWORK_IDS[network],
+              phone,
+              plan: providerPlanId,
+              'request-id': providerRequestId
+            };
       } else {
         const amount = Number(body.amount);
 
@@ -576,7 +597,9 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 
       orderRef = db.ref(`dataAirtimeOrders/${uid}/${id}`);
 
-      const mode = String(process.env.MELE_MODE || 'test').toLowerCase();
+      const mode = provider === 'PAIRGATE'
+        ? pairgateMode()
+        : String(process.env.MELE_MODE || 'test').toLowerCase();
 
       const order = {
         id,
@@ -589,7 +612,7 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         providerPlanId,
         providerCost,
         profit: providerCost !== null ? customerAmount - providerCost : null,
-        provider: 'MELE_DATA',
+        provider: `${provider}_DATA`,
         providerReference: providerRequestId,
         mode,
         status: 'creating',
@@ -643,10 +666,12 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
       let providerResult;
 
       try {
-        providerResult = await meleRequest(
-          kind === 'data' ? '/data' : '/topup',
-          { method: 'POST', body: providerBody }
-        );
+        providerResult = provider === 'PAIRGATE'
+          ? await pairgateRequest('/data/purchase', { body: providerBody, mode })
+          : await meleRequest(
+              kind === 'data' ? '/data' : '/topup',
+              { method: 'POST', body: providerBody }
+            );
       } catch (networkError) {
         await orderRef.update({
           status: 'pending',
@@ -885,11 +910,13 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
           cost: Number(p?.providerCost),
           providerPlanId: String(p?.providerPlanId || ''),
           enabled: p?.enabled === true,
-          verified: p?.verified === true
+          verified: p?.verified === true,
+          provider: planProvider(p)
         }))
         .filter(p =>
           p.enabled &&
           p.verified &&
+          isConnected(p.provider) &&
           ALLOWED_NETWORKS.has(p.network) &&
           (!network || p.network === network) &&
           Number.isSafeInteger(p.price) &&
@@ -1266,7 +1293,13 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
       // is also checked with the provider. It is only completed/refunded when MELE itself confirms the outcome.
       const staleProcessing = order.status === 'processing' && now() - Number(order.createdAt || 0) > 120000;
 
-      if ((order.status === 'pending' || staleProcessing) && order.providerReference) {
+      // Each order is checked only with the provider that received it.
+      // Pairgate can be checked only once it has given us its TRX reference code.
+      const isPairgateOrder = order.provider === 'PAIRGATE_DATA' &&
+        String(order.providerReference || '').startsWith('TRX');
+      const isMeleOrder = !order.provider || order.provider === 'MELE_DATA';
+
+      if ((isMeleOrder || isPairgateOrder) && (order.status === 'pending' || staleProcessing) && order.providerReference) {
         const ref = encodeURIComponent(order.providerReference);
 
         const statusPath = order.kind === 'data'
@@ -1279,7 +1312,9 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
 
         if (statusPath) {
           try {
-            const result = await meleRequest(statusPath);
+            const result = isPairgateOrder
+              ? await pairgateRequest(`/transaction/status?reference_code=${ref}`)
+              : await meleRequest(statusPath);
 
             if (result.response.ok) {
               const status = normalizeStatus(result.payload);
