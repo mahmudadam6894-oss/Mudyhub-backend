@@ -854,29 +854,67 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
   });
 }
 
-// Temporary helper: prints Pairgate plan IDs in the Render log when LOG_PAIRGATE_PLANS=yes.
-// It only reads the plan list; nothing is bought and the key is never printed.
-async function logPairgatePlans() {
-  for (const network of ['mtn', 'airtel']) {
-    try {
-      const response = await fetch(`${PAIRGATE_BASE_URL}/data-plans?provider_id=${network}&plan_type=CG`, {
-        headers: { Authorization: `Bearer ${String(process.env.PAIRGATE_API_KEY || '').trim()}`, Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000)
-      });
-      const body = await response.json();
-      const plans = Object.values(body?.data || {}).flat();
-      if (!plans.length) console.log('[PAIRGATE PLANS]', network, 'none:', response.status, body?.message || '');
-      for (const p of plans) {
-        console.log(`[PAIRGATE PLANS] ${network} | id ${p.plan_id} | ${p.name} | N${p.price} | ${p.duration} days`);
+// Copies every Pairgate data plan into the catalog at cost + 10%, when SYNC_PAIRGATE_PLANS=yes.
+// It only reads from Pairgate (nothing is bought). Entry names are 900000 + Pairgate plan ID,
+// so MELE plans are never touched. A plan you switched off by hand stays off.
+async function syncPairgatePlans(db, pauseMs = 1500) {
+  const root = db.ref('serviceCatalog/dataPlans');
+  const existing = (await root.once('value')).val() || {};
+  const updates = {};
+  let count = 0;
+
+  for (const network of ['MTN', 'AIRTEL', 'GLO', '9MOBILE']) {
+    for (const type of ['CG', 'CG_LITE', 'SME', 'GIFTING', 'AWOOF']) {
+      await new Promise(done => setTimeout(done, pauseMs)); // Pairgate rate limit
+      try {
+        const response = await fetch(`${PAIRGATE_BASE_URL}/data-plans?provider_id=${network.toLowerCase()}&plan_type=${type}`, {
+          headers: { Authorization: `Bearer ${String(process.env.PAIRGATE_API_KEY || '').trim()}`, Accept: 'application/json' },
+          signal: AbortSignal.timeout(15000)
+        });
+        const body = await response.json();
+        if (!response.ok || body?.status !== 'success') {
+          console.log('[PAIRGATE SYNC]', network, type, 'skipped:', response.status, body?.message || '');
+          continue;
+        }
+
+        for (const plan of Object.values(body.data || {}).flat()) {
+          const id = String(plan?.plan_id || '');
+          const cost = Number(plan?.price);
+          if (!/^\d{1,5}$/.test(id) || !(cost > 0)) continue;
+
+          const key = String(900000 + Number(id));
+          const days = Number(plan.duration);
+          updates[key] = {
+            provider: 'PAIRGATE',
+            network,
+            type,
+            name: String(plan.name || 'Data bundle').slice(0, 80),
+            validity: days > 0 ? `${days} Days` : null,
+            providerPlanId: Number(id),
+            providerCost: cost,
+            sellingPrice: Math.ceil((cost * 110) / 100),
+            enabled: existing[key]?.enabled !== false,
+            verified: true
+          };
+          count++;
+        }
+      } catch (error) {
+        console.log('[PAIRGATE SYNC]', network, type, 'failed:', error.message);
       }
-    } catch (error) {
-      console.log('[PAIRGATE PLANS]', network, 'failed:', error.message);
     }
   }
+
+  // The hand-made test plan would show twice, so switch it off once the real copy exists.
+  if (updates['900015'] && existing['9001']?.provider === 'PAIRGATE') updates['9001/enabled'] = false;
+
+  if (count) await root.update(updates);
+  console.log(`[PAIRGATE SYNC] finished: ${count} plans saved.`);
 }
 
 export default function registerDataAirtime({ app, db, authenticatedUid, requireAdmin }) {
-  if (process.env.LOG_PAIRGATE_PLANS === 'yes') logPairgatePlans();
+  if (process.env.SYNC_PAIRGATE_PLANS === 'yes') {
+    syncPairgatePlans(db).catch(error => console.error('[PAIRGATE SYNC] error:', error.message));
+  }
 
 
   // ==========================================================================
