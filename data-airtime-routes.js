@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { sendPush } from './push.js';
 
 const MELE_BASE_URL = 'https://api.meledata.ng/api/v1/developer';
+const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 const ALLOWED_NETWORKS = new Set(['MTN', 'AIRTEL', 'GLO', '9MOBILE']);
 const NETWORK_IDS = { MTN: 1, GLO: 2, '9MOBILE': 3, AIRTEL: 4 };
 const MAX_PIN_ATTEMPTS = 5;
@@ -93,7 +94,74 @@ async function meleRequest(path, { method = 'GET', body, timeoutMs = 15000 } = {
     clearTimeout(timer);
   }
 }
+// ============================================================================
+// PAIRGATE API CONNECTION
+// Separate from MELE. Never use MELE credentials for Pairgate.
+// ============================================================================
+function pairgateApiKey() {
+  const key = String(process.env.PAIRGATE_API_KEY || '').trim();
 
+  if (!key) {
+    throw new Error('Pairgate API key is not configured.');
+  }
+
+  return key;
+}
+
+async function pairgateRequest(path, {
+  method = 'GET',
+  body,
+  timeoutMs = 20000
+} = {}) {
+  const key = pairgateApiKey();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(`${PAIRGATE_BASE_URL}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache'
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal
+    });
+
+    const raw = await response.text();
+    let payload;
+
+    try {
+      payload = raw ? JSON.parse(raw) : {};
+    } catch {
+      payload = { raw: raw.slice(0, 500) };
+    }
+
+    return { response, payload };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizePairgateStatus(payload) {
+  const value = String(
+    payload?.data?.status ??
+    payload?.status ??
+    ''
+  ).toLowerCase();
+
+  if (['successful', 'success', 'completed'].includes(value)) {
+    return 'success';
+  }
+
+  if (['failed', 'failure', 'error', 'rejected'].includes(value)) {
+    return 'failed';
+  }
+
+  return 'pending';
+}
 function normalizeStatus(payload) {
   const nested = payload?.data?.status;
   const raw = nested !== undefined && nested !== null ? nested : payload?.status;
