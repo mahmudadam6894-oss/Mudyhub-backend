@@ -84,7 +84,17 @@ app.use('/api/auth/complete-registration', ipLimiter({ name: 'register', max: 20
 
 // Only the two campus routes that receive images may send big bodies, and only when signed in.
 // The Paystack webhook needs the exact raw body to check its signature, so that is kept for both.
-const keepRawBody = (req, _res, buf) => { if (req.originalUrl && req.originalUrl.startsWith('/api/paystack/webhook')) req.rawBody = buf; };
+const keepRawBody = (req, _res, buf) => {
+  if (
+    req.originalUrl &&
+    (
+      req.originalUrl.startsWith('/api/paystack/webhook') ||
+      req.originalUrl.startsWith('/api/data-airtime/pairgate/webhook')
+    )
+  ) {
+    req.rawBody = buf;
+  }
+};
 const bigJson = express.json({ limit: '50mb', verify: keepRawBody });
 const normalJson = express.json({ limit: '5mb', verify: keepRawBody });
 const BIG_BODY_PATHS = new Set(['/api/generate', '/api/siwes']);
