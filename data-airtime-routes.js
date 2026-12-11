@@ -854,7 +854,30 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
   });
 }
 
+// Temporary helper: prints Pairgate plan IDs in the Render log when LOG_PAIRGATE_PLANS=yes.
+// It only reads the plan list; nothing is bought and the key is never printed.
+async function logPairgatePlans() {
+  for (const network of ['mtn', 'airtel']) {
+    try {
+      const response = await fetch(`${PAIRGATE_BASE_URL}/data-plans?provider_id=${network}&plan_type=CG`, {
+        headers: { Authorization: `Bearer ${String(process.env.PAIRGATE_API_KEY || '').trim()}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(15000)
+      });
+      const body = await response.json();
+      const plans = Object.values(body?.data || {}).flat();
+      if (!plans.length) console.log('[PAIRGATE PLANS]', network, 'none:', response.status, body?.message || '');
+      for (const p of plans) {
+        console.log(`[PAIRGATE PLANS] ${network} | id ${p.plan_id} | ${p.name} | N${p.price} | ${p.duration} days`);
+      }
+    } catch (error) {
+      console.log('[PAIRGATE PLANS]', network, 'failed:', error.message);
+    }
+  }
+}
+
 export default function registerDataAirtime({ app, db, authenticatedUid, requireAdmin }) {
+  if (process.env.LOG_PAIRGATE_PLANS === 'yes') logPairgatePlans();
+
 
   // ==========================================================================
   // CUSTOMER-FACING VERIFIED DATA PLANS
