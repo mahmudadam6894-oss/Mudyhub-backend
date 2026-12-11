@@ -857,7 +857,7 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 // Copies every Pairgate data plan into the catalog at cost + 10%, when SYNC_PAIRGATE_PLANS=yes.
 // It only reads from Pairgate (nothing is bought). Entry names are 900000 + Pairgate plan ID,
 // so MELE plans are never touched. A plan you switched off by hand stays off.
-async function syncPairgatePlans(db, pauseMs = 1500) {
+async function syncPairgatePlans(db, pauseMs = 6000) {
   const root = db.ref('serviceCatalog/dataPlans');
   const existing = (await root.once('value')).val() || {};
   const updates = {};
@@ -867,10 +867,16 @@ async function syncPairgatePlans(db, pauseMs = 1500) {
     for (const type of ['CG', 'CG_LITE', 'SME', 'GIFTING', 'AWOOF']) {
       await new Promise(done => setTimeout(done, pauseMs)); // Pairgate rate limit
       try {
-        const response = await fetch(`${PAIRGATE_BASE_URL}/data-plans?provider_id=${network.toLowerCase()}&plan_type=${type}`, {
+        const ask = () => fetch(`${PAIRGATE_BASE_URL}/data-plans?provider_id=${network.toLowerCase()}&plan_type=${type}`, {
           headers: { Authorization: `Bearer ${String(process.env.PAIRGATE_API_KEY || '').trim()}`, Accept: 'application/json' },
           signal: AbortSignal.timeout(15000)
         });
+        let response = await ask();
+        // Too many requests: wait about a minute and try again, up to 3 times.
+        for (let attempt = 0; response.status === 429 && attempt < 3; attempt++) {
+          await new Promise(done => setTimeout(done, pauseMs * 11));
+          response = await ask();
+        }
         const body = await response.json();
         if (!response.ok || body?.status !== 'success') {
           console.log('[PAIRGATE SYNC]', network, type, 'skipped:', response.status, body?.message || '');
