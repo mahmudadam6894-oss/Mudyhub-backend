@@ -429,15 +429,7 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 
       // AUDIT FIX: refuse BEFORE any money moves if the provider is not configured correctly.
       // Previously this error surfaced after the wallet was debited and was misreported as "pending".
-      try {
-        providerKey();
-      } catch (configError) {
-        console.error('[DATA-AIRTIME] Provider configuration error:', configError.message);
-        return res.status(503).json({
-          ok: false,
-          error: 'This service is temporarily unavailable. You have not been charged. Please try again later.'
-        });
-      }
+      // (The provider-specific check now runs below, once we know which provider will be used.)
 
       await verifyWalletPin(db, uid, body.pin);
 
@@ -609,6 +601,18 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
       const id = `vtu_${crypto.randomUUID().replace(/-/g, '')}`;
 
       orderRef = db.ref(`dataAirtimeOrders/${uid}/${id}`);
+
+      if (provider === 'MELE') {
+        try {
+          providerKey();
+        } catch (configError) {
+          console.error('[DATA-AIRTIME] Provider configuration error:', configError.message);
+          return res.status(503).json({
+            ok: false,
+            error: 'This service is temporarily unavailable. You have not been charged. Please try again later.'
+          });
+        }
+      }
 
       const mode = provider === 'PAIRGATE'
         ? pairgateMode()
@@ -867,6 +871,30 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
   });
 }
 
+// Selling price = cost + margin. Margin is the smaller of 10% of cost and the larger of N20 and 4% of cost.
+// Above N2,400 the margin is raised to 2% + N110 (never above 10%) so a Paystack top-up fee does not eat it.
+function sellingPriceFor(cost) {
+  const tenPercent = cost * 0.10;
+  const floor = Math.max(20, cost * 0.04, cost >= 2400 ? cost * 0.02 + 110 : 0);
+  return Math.ceil(cost + Math.min(tenPercent, floor));
+}
+
+// Switches every MELE plan off when REMOVE_MELE_PLANS=yes. Nothing is deleted, so a plan can be turned back on.
+async function disableMelePlans(db) {
+  const root = db.ref('serviceCatalog/dataPlans');
+  const plans = (await root.once('value')).val() || {};
+  const updates = {};
+  let count = 0;
+  for (const [key, plan] of Object.entries(plans)) {
+    if (planProvider(plan) === 'MELE' && plan?.enabled !== false) {
+      updates[`${key}/enabled`] = false;
+      count++;
+    }
+  }
+  if (count) await root.update(updates);
+  console.log(`[MELE PLANS] switched off ${count} plans.`);
+}
+
 // Copies every Pairgate data plan into the catalog at cost + 10%, when SYNC_PAIRGATE_PLANS=yes.
 // It only reads from Pairgate (nothing is bought). Entry names are 900000 + Pairgate plan ID,
 // so MELE plans are never touched. A plan you switched off by hand stays off.
@@ -911,7 +939,7 @@ async function syncPairgatePlans(db, pauseMs = 6000) {
             validity: days > 0 ? `${days} Days` : null,
             providerPlanId: Number(id),
             providerCost: cost,
-            sellingPrice: Math.ceil((cost * 110) / 100),
+            sellingPrice: sellingPriceFor(cost),
             enabled: existing[key]?.enabled !== false,
             verified: true
           };
@@ -931,6 +959,9 @@ async function syncPairgatePlans(db, pauseMs = 6000) {
 }
 
 export default function registerDataAirtime({ app, db, authenticatedUid, requireAdmin }) {
+  if (process.env.REMOVE_MELE_PLANS === 'yes') {
+    disableMelePlans(db).catch(error => console.error('[MELE PLANS] error:', error.message));
+  }
   if (process.env.SYNC_PAIRGATE_PLANS === 'yes') {
     syncPairgatePlans(db).catch(error => console.error('[PAIRGATE SYNC] error:', error.message));
   }
