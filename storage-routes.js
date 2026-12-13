@@ -12,7 +12,7 @@
 // and call presignRead() themselves after their own permission checks.
 import { spawn } from "child_process";
 import { createWriteStream, createReadStream } from "fs";
-import { mkdtemp, rm, stat } from "fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pipeline } from "stream/promises";
@@ -395,9 +395,19 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
 
             await step("download", async () => pipeline(await getObjectStream(originalKey), createWriteStream(inputPath)));
 
+            // texts and stickers from the app are written next to the video so ffmpeg can place them
+            const overlayPaths = [];
+            await step("overlays", async () => {
+                for (let i = 0; i < edit.overlays.length; i++) {
+                    const p = join(workDir, `overlay-${i}.png`);
+                    await writeFile(p, edit.overlays[i].buf);
+                    overlayPaths.push(p);
+                }
+            });
+
             // The finished video has to fit under 10 MB, so its bitrate is capped by its length.
             await step("convert", () => runFfmpeg(buildFfmpegArgs({
-                inputPath, outputPath, start, end, edit,
+                inputPath, outputPath, start, end, edit, overlayPaths,
                 targetBytes: TARGET_OUTPUT_BYTES, maxBytes: 10 * MB
             })));
 
