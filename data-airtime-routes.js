@@ -10,8 +10,20 @@ const PIN_LOCK_MS = 15 * 60 * 1000;
 const ORDER_ID_PATTERN = /^vtu_[a-f0-9]{32}$/;
 const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 // Pairgate plans are usable only when its key is set on the server.
+const ALRAHUZ_BASE_URL = 'https://www.alrahuzdata.com.ng';
+const alrahuzToken = () => String(process.env.ALRAHUZ_API_TOKEN || '').trim();
 const isConnected = provider => provider === 'MELE' ||
-  (provider === 'PAIRGATE' && !!String(process.env.PAIRGATE_API_KEY || '').trim());
+  (provider === 'PAIRGATE' && !!String(process.env.PAIRGATE_API_KEY || '').trim()) ||
+  (provider === 'ALRAHUZ' && !!alrahuzToken());
+// Which providers' data plans customers can see and buy. Set ACTIVE_DATA_PROVIDERS on Render,
+// for example PAIRGATE or PAIRGATE,ALRAHUZ. Empty means every connected provider.
+const isOfferable = provider => {
+  const list = String(process.env.ACTIVE_DATA_PROVIDERS || '')
+    .split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
+  return isConnected(provider) && (list.length === 0 || list.includes(provider));
+};
+// Alrahuz has no test endpoint, so test mode only checks the token with a read-only balance call and sends nothing.
+const alrahuzMode = () => String(process.env.ALRAHUZ_MODE || 'test').toLowerCase() === 'live' ? 'live' : 'test';
 // Which provider sells airtime. Set AIRTIME_PROVIDER=PAIRGATE on Render to use Pairgate; otherwise MELE.
 const airtimeProvider = () =>
   String(process.env.AIRTIME_PROVIDER || '').trim().toUpperCase() === 'PAIRGATE' && isConnected('PAIRGATE')
@@ -168,6 +180,86 @@ async function pairgateRequest(path, { body, mode = pairgateMode() } = {}) {
     return pairgateResult(response.status, payload || {}, mode, isStatusCheck);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// Turns Alrahuz replies into the shape the MELE/Pairgate flow already understands.
+// A refund happens only on a clear rejection or an explicit failed status; anything doubtful stays pending.
+function alrahuzResult(httpStatus, body, mode, isStatusCheck) {
+  const word = String(body?.Status ?? body?.status ?? '').toLowerCase();
+  let status = 'pending';
+  if (['successful', 'success', 'completed', 'delivered'].includes(word)) status = 'success';
+  else if (['failed', 'fail', 'failure', 'rejected', 'reversed', 'refunded', 'cancelled', 'canceled'].includes(word)) status = 'failed';
+
+  const rawMessage = body?.error ?? body?.message ?? body?.detail ?? body?.api_response ?? '';
+  const message = (typeof rawMessage === 'string' ? rawMessage : JSON.stringify(rawMessage)).slice(0, 240);
+  const reference = body?.id !== undefined && body?.id !== null ? String(body.id) : null;
+  const reply = (st, code) => ({
+    mode,
+    response: { ok: code < 400, status: code },
+    payload: { status: st, message, data: { reference } }
+  });
+
+  if (isStatusCheck) return httpStatus === 200 ? reply(status, 200) : reply('pending', 502);
+
+  if (httpStatus >= 500 || httpStatus === 408) return reply('pending', 202);
+  if (httpStatus >= 400) return reply('failed', 422); // for example "insufficient balance" or a wrong plan
+  if (status === 'success') return reply('success', 200);
+  if (status === 'failed') return reply('failed', 422);
+  return reply('pending', 202);
+}
+
+async function alrahuzRequest(path, { body, mode = alrahuzMode() } = {}) {
+  const token = alrahuzToken();
+  if (!token) throw new Error('ALRAHUZ_API_TOKEN is not configured.');
+
+  const call = async (callPath, init = {}) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch(`${ALRAHUZ_BASE_URL}${callPath}`, {
+        ...init,
+        headers: { Authorization: `Token ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+        signal: controller.signal
+      });
+      let payload = null;
+      try { payload = await response.json(); } catch { /* unreadable reply */ }
+      return { response, payload };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const isStatusCheck = !body;
+
+  if (!isStatusCheck && mode !== 'live') {
+    await call('/api/v1/wallet-balance/'); // proves the token is reachable; nothing is bought
+    return {
+      mode,
+      response: { ok: false, status: 422 },
+      payload: { status: 'failed', message: 'Alrahuz test only. No data was sent.', data: { reference: null } }
+    };
+  }
+
+  const { response, payload } = await call(path, body ? { method: 'POST', body: JSON.stringify(body) } : {});
+  // An unreadable success reply is doubtful, so it stays pending.
+  if (!payload && response.status < 400) return alrahuzResult(502, {}, mode, isStatusCheck);
+  return alrahuzResult(response.status, payload || {}, mode, isStatusCheck);
+}
+
+// Temporary helper: prints Alrahuz network IDs in the Render log when LOG_ALRAHUZ_NETWORKS=yes (read-only).
+async function logAlrahuzNetworks() {
+  for (const path of ['/api/network/', '/api/v1/networks/']) {
+    try {
+      const response = await fetch(`${ALRAHUZ_BASE_URL}${path}`, {
+        headers: { Authorization: `Token ${alrahuzToken()}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(15000)
+      });
+      const text = (await response.text()).replace(/\s+/g, ' ');
+      console.log('[ALRAHUZ NETWORKS]', path, response.status, text.slice(0, 1500));
+    } catch (error) {
+      console.log('[ALRAHUZ NETWORKS]', path, 'failed:', error.message);
+    }
   }
 }
 
@@ -466,7 +558,14 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         }
 
         // Never send another provider's plan ID to MELE. This runs before any money moves.
-        if (!isConnected(planProvider(plan))) {
+        if (!isOfferable(planProvider(plan))) {
+          return res.status(503).json({
+            ok: false,
+            error: 'This plan is not available yet. You have not been charged.'
+          });
+        }
+
+        if (planProvider(plan) === 'ALRAHUZ' && !/^\d{1,4}$/.test(String(plan.providerNetworkId ?? ''))) {
           return res.status(503).json({
             ok: false,
             error: 'This plan is not available yet. You have not been charged.'
@@ -510,12 +609,20 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
               recipient: phone,
               reference: providerRequestId
             }
-          : {
-              network: NETWORK_IDS[network],
-              phone,
-              plan: providerPlanId,
-              'request-id': providerRequestId
-            };
+          : provider === 'ALRAHUZ'
+            ? {
+                network: Number(plan.providerNetworkId),
+                plan: providerPlanId,
+                mobile_number: phone,
+                Ported_number: false,
+                customer_ref: providerRequestId
+              }
+            : {
+                network: NETWORK_IDS[network],
+                phone,
+                plan: providerPlanId,
+                'request-id': providerRequestId
+              };
       } else {
         const amount = Number(body.amount);
 
@@ -616,7 +723,9 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 
       const mode = provider === 'PAIRGATE'
         ? pairgateMode()
-        : String(process.env.MELE_MODE || 'test').toLowerCase();
+        : provider === 'ALRAHUZ'
+          ? alrahuzMode()
+          : String(process.env.MELE_MODE || 'test').toLowerCase();
 
       const order = {
         id,
@@ -685,7 +794,9 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
       try {
         providerResult = provider === 'PAIRGATE'
           ? await pairgateRequest(kind === 'data' ? '/data/purchase' : '/airtime/purchase', { body: providerBody, mode })
-          : await meleRequest(
+          : provider === 'ALRAHUZ'
+            ? await alrahuzRequest('/api/data/', { body: providerBody, mode })
+            : await meleRequest(
               kind === 'data' ? '/data' : '/topup',
               { method: 'POST', body: providerBody }
             );
@@ -959,6 +1070,7 @@ async function syncPairgatePlans(db, pauseMs = 6000) {
 }
 
 export default function registerDataAirtime({ app, db, authenticatedUid, requireAdmin }) {
+  if (process.env.LOG_ALRAHUZ_NETWORKS === 'yes' && alrahuzToken()) logAlrahuzNetworks();
   if (process.env.REMOVE_MELE_PLANS === 'yes') {
     disableMelePlans(db).catch(error => console.error('[MELE PLANS] error:', error.message));
   }
@@ -1027,7 +1139,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
         .filter(p =>
           p.enabled &&
           p.verified &&
-          isConnected(p.provider) &&
+          isOfferable(p.provider) &&
           ALLOWED_NETWORKS.has(p.network) &&
           (!network || p.network === network) &&
           Number.isSafeInteger(p.price) &&
@@ -1124,6 +1236,20 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
 
       if (actor.role !== 'super_admin') {
         throw new Error('Forbidden');
+      }
+
+      if (String(req.query.provider || '').toLowerCase() === 'alrahuz') {
+        if (!alrahuzToken()) throw new Error('Alrahuz is not configured.');
+        const response = await fetch(`${ALRAHUZ_BASE_URL}/api/v1/wallet-balance/`, {
+          headers: { Authorization: `Token ${alrahuzToken()}`, Accept: 'application/json' },
+          signal: AbortSignal.timeout(15000)
+        });
+        const body = await response.json().catch(() => ({}));
+        const value = Number(body?.balance);
+        if (!response.ok || !Number.isFinite(value)) {
+          return res.status(502).json({ ok: false, error: 'Could not read the Alrahuz balance.' });
+        }
+        return res.json({ ok: true, mode: alrahuzMode(), balance: value, currency: body.currency || 'NGN' });
       }
 
       if (String(req.query.provider || '').toLowerCase() === 'pairgate') {
@@ -1443,9 +1569,11 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
       // Pairgate can be checked only once it has given us its TRX reference code.
       const isPairgateOrder = order.provider === 'PAIRGATE_DATA' &&
         String(order.providerReference || '').startsWith('TRX');
+      const isAlrahuzOrder = order.provider === 'ALRAHUZ_DATA' &&
+        !!order.providerReference && !String(order.providerReference).startsWith('MH_');
       const isMeleOrder = !order.provider || order.provider === 'MELE_DATA';
 
-      if ((isMeleOrder || isPairgateOrder) && (order.status === 'pending' || staleProcessing) && order.providerReference) {
+      if ((isMeleOrder || isPairgateOrder || isAlrahuzOrder) && (order.status === 'pending' || staleProcessing) && order.providerReference) {
         const ref = encodeURIComponent(order.providerReference);
 
         const statusPath = order.kind === 'data'
@@ -1460,7 +1588,9 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
           try {
             const result = isPairgateOrder
               ? await pairgateRequest(`/transaction/status?reference_code=${ref}`)
-              : await meleRequest(statusPath);
+              : isAlrahuzOrder
+                ? await alrahuzRequest(`/api/data/${ref}`)
+                : await meleRequest(statusPath);
 
             if (result.response.ok) {
               const status = normalizeStatus(result.payload);
