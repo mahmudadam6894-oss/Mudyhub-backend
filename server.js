@@ -1257,10 +1257,14 @@ app.use((err, req, res, next) => {
   return res.status(500).json({ error: 'Something went wrong. Please try again.' });
 });
 
+
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+const HOST = "0.0.0.0";
+
+app.listen(PORT, HOST, () => {
+  console.log(`MudyHub server running on ${HOST}:${PORT}`);
 });
+
 
 
         
