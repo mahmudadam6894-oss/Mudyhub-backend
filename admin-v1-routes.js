@@ -2418,8 +2418,9 @@ export default function registerAdminV1({
     await db.ref().update({
       [`admins/${RT.admin}`]: { role: 'normal_admin', status: 'active', name: 'Rules test admin', permissions: { support: true }, rulesTest: true, createdAt: now },
       [`admins/${RT.super}`]: { role: 'super_admin', status: 'active', name: 'Rules test super admin', rulesTest: true, createdAt: now },
-      [`users/${RT.user}`]: { fullName: 'Rules test user', username: RT.user, joinedAt: now },
-      [`users/${RT.other}`]: { fullName: 'Rules test other', username: RT.other, joinedAt: now }
+      // Same shape as a real signup record, so the tests run against a realistic account.
+      [`users/${RT.user}`]: { uid: RT.user, fullName: 'Rules test user', username: RT.user, email: RT.user + '@rulestest.invalid', phone: '', role: 'student', skill: '', walletBalance: 0, pendingBalance: 0, xp: 0, quizStreak: 0, profilePic: '', joinedAt: now },
+      [`users/${RT.other}`]: { uid: RT.other, fullName: 'Rules test other', username: RT.other, email: RT.other + '@rulestest.invalid', phone: '', role: 'student', skill: '', walletBalance: 0, pendingBalance: 0, xp: 0, quizStreak: 0, profilePic: '', joinedAt: now }
     });
     const accounts = {};
     for (const r of ['user', 'admin', 'super']) accounts[r] = { uid: RT[r], token: await admin.auth().createCustomToken(RT[r]) };
