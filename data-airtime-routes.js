@@ -10,7 +10,7 @@ const PIN_LOCK_MS = 15 * 60 * 1000;
 const ORDER_ID_PATTERN = /^vtu_[a-f0-9]{32}$/;
 const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 // Pairgate plans are usable only when its key is set on the server.
-const ALRAHUZ_BASE_URL = 'https://www.alrahuzdata.com.ng';
+const ALRAHUZ_BASE_URL = 'https://alrahuzdata.com.ng';
 const alrahuzToken = () => String(process.env.ALRAHUZ_API_TOKEN || '').trim();
 const isConnected = provider => provider === 'MELE' ||
   (provider === 'PAIRGATE' && !!String(process.env.PAIRGATE_API_KEY || '').trim()) ||
@@ -1006,6 +1006,83 @@ async function disableMelePlans(db) {
   console.log(`[MELE PLANS] switched off ${count} plans.`);
 }
 
+// Copies every Alrahuz data plan into the catalog at cost + margin, when SYNC_ALRAHUZ_PLANS=yes.
+// It only reads Alrahuz's plan list (nothing is bought). Entry names are 800000 + Alrahuz plan ID,
+// so MELE and Pairgate plans are never touched. A plan you switched off by hand stays off.
+async function syncAlrahuzPlans(db) {
+  const NET = { MTN: 'MTN', GLO: 'GLO', AIRTEL: 'AIRTEL', '9MOBILE': '9MOBILE', ETISALAT: '9MOBILE' };
+  const cleanNet = v => NET[String(v || '').toUpperCase().replace(/_?PLANS?$/, '').replace(/\s+/g, '')] || null;
+
+  const response = await fetch(`${ALRAHUZ_BASE_URL}/api/get/network/`, {
+    headers: { Authorization: `Token ${alrahuzToken()}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(20000)
+  });
+  const text = await response.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* not JSON */ }
+  if (!response.ok || !body) {
+    console.log('[ALRAHUZ SYNC] could not read the plan list:', response.status, text.replace(/\s+/g, ' ').slice(0, 300));
+    return;
+  }
+
+  // The reply is grouped by network (an object keyed by network, or a list of networks), so walk it
+  // and collect every row that looks like a plan.
+  const rows = [];
+  const walk = (node, ctx) => {
+    if (Array.isArray(node)) return node.forEach(item => walk(item, ctx));
+    if (!node || typeof node !== 'object') return;
+    const amount = Number(node.plan_amount ?? node.amount ?? node.price);
+    const id = node.id ?? node.plan_id;
+    const size = node.plan ?? node.size ?? node.plan_name ?? node.name;
+    if (id !== undefined && Number.isFinite(amount) && size !== undefined) {
+      const netId = [node.network_id, node.network, ctx.id].map(Number).find(n => Number.isInteger(n) && n > 0 && n < 10000);
+      rows.push({
+        id: String(id),
+        net: cleanNet(node.plan_network ?? node.network_name) || ctx.net,
+        netId,
+        type: String(node.plan_type ?? node.type ?? '').replace(/\s+/g, ' ').trim().toUpperCase() || null,
+        size: String(size).trim(),
+        validity: String(node.month_validate ?? node.validity ?? '').trim() || null,
+        cost: amount
+      });
+      return;
+    }
+    const own = cleanNet(node.name ?? node.network_name ?? node.plan_network);
+    const next = own ? { net: own, id: node.id ?? node.network_id ?? ctx.id } : ctx;
+    for (const [key, value] of Object.entries(node)) walk(value, { net: cleanNet(key) || next.net, id: next.id });
+  };
+  walk(body, { net: null, id: null });
+
+  const root = db.ref('serviceCatalog/dataPlans');
+  const existing = (await root.once('value')).val() || {};
+  const updates = {};
+  let count = 0;
+  let skipped = 0;
+
+  for (const row of rows) {
+    if (!row.net || !/^\d{1,5}$/.test(row.id) || !(row.cost > 0) || !row.netId) { skipped++; continue; }
+    const key = String(800000 + Number(row.id));
+    updates[key] = {
+      provider: 'ALRAHUZ',
+      network: row.net,
+      type: row.type,
+      name: row.size.slice(0, 80),
+      validity: row.validity,
+      providerPlanId: Number(row.id),
+      providerNetworkId: row.netId,
+      providerCost: row.cost,
+      sellingPrice: sellingPriceFor(row.cost),
+      enabled: existing[key]?.enabled !== false,
+      verified: true
+    };
+    count++;
+  }
+
+  if (count) await root.update(updates);
+  if (!count) console.log('[ALRAHUZ SYNC] no plans recognised. Reply started with:', text.replace(/\s+/g, ' ').slice(0, 800));
+  console.log(`[ALRAHUZ SYNC] finished: ${count} plans saved, ${skipped} rows skipped.`);
+}
+
 // Copies every Pairgate data plan into the catalog at cost + 10%, when SYNC_PAIRGATE_PLANS=yes.
 // It only reads from Pairgate (nothing is bought). Entry names are 900000 + Pairgate plan ID,
 // so MELE plans are never touched. A plan you switched off by hand stays off.
@@ -1073,6 +1150,9 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
   if (process.env.LOG_ALRAHUZ_NETWORKS === 'yes' && alrahuzToken()) logAlrahuzNetworks();
   if (process.env.REMOVE_MELE_PLANS === 'yes') {
     disableMelePlans(db).catch(error => console.error('[MELE PLANS] error:', error.message));
+  }
+  if (process.env.SYNC_ALRAHUZ_PLANS === 'yes' && alrahuzToken()) {
+    syncAlrahuzPlans(db).catch(error => console.error('[ALRAHUZ SYNC] error:', error.message));
   }
   if (process.env.SYNC_PAIRGATE_PLANS === 'yes') {
     syncPairgatePlans(db).catch(error => console.error('[PAIRGATE SYNC] error:', error.message));
