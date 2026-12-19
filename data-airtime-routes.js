@@ -12,9 +12,15 @@ const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 // Pairgate plans are usable only when its key is set on the server.
 const ALRAHUZ_BASE_URL = 'https://alrahuzdata.com.ng';
 const alrahuzToken = () => String(process.env.ALRAHUZ_API_TOKEN || '').trim();
+const alrahuzLogin = () => ({
+  username: String(process.env.ALRAHUZ_USERNAME || '').trim(),
+  password: String(process.env.ALRAHUZ_PASSWORD || '')
+});
+// Alrahuz is usable with either a long-lived API token, or (without one) the account username and password.
+const alrahuzReady = () => !!alrahuzToken() || (!!alrahuzLogin().username && !!alrahuzLogin().password);
 const isConnected = provider => provider === 'MELE' ||
   (provider === 'PAIRGATE' && !!String(process.env.PAIRGATE_API_KEY || '').trim()) ||
-  (provider === 'ALRAHUZ' && !!alrahuzToken());
+  (provider === 'ALRAHUZ' && alrahuzReady());
 // Which providers' data plans customers can see and buy. Set ACTIVE_DATA_PROVIDERS on Render,
 // for example PAIRGATE or PAIRGATE,ALRAHUZ. Empty means every connected provider.
 const isOfferable = provider => {
@@ -209,19 +215,63 @@ function alrahuzResult(httpStatus, body, mode, isStatusCheck) {
   return reply('pending', 202);
 }
 
+// Authorization header for Alrahuz. With ALRAHUZ_API_TOKEN set it is the fixed token. Otherwise we sign in with
+// ALRAHUZ_USERNAME / ALRAHUZ_PASSWORD (POST /api/v1/authorize/), keep the short-lived access token in memory
+// until just before it expires, and sign in again when needed. Only one sign-in runs at a time.
+let alrahuzJwtValue = null;
+let alrahuzJwtExpires = 0;
+let alrahuzJwtLogin = null;
+
+async function alrahuzAuthorization(force = false) {
+  const fixed = alrahuzToken();
+  if (fixed) return `Token ${fixed}`;
+  if (!force && alrahuzJwtValue && Date.now() < alrahuzJwtExpires) return `Bearer ${alrahuzJwtValue}`;
+
+  if (!alrahuzJwtLogin) {
+    alrahuzJwtLogin = (async () => {
+      const { username, password } = alrahuzLogin();
+      if (!username || !password) throw new Error('Alrahuz is not configured.');
+      const response = await fetch(`${ALRAHUZ_BASE_URL}/api/v1/authorize/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ username, password }),
+        signal: AbortSignal.timeout(15000)
+      });
+      const body = await response.json().catch(() => null);
+      const access = body?.access ?? body?.access_token ?? body?.token ?? body?.data?.access;
+      if (!response.ok || typeof access !== 'string' || !access) {
+        throw new Error(`Alrahuz sign-in failed (HTTP ${response.status}).`);
+      }
+      // Use the token's own expiry when it has one; otherwise assume 4 minutes.
+      let expires = Date.now() + 4 * 60 * 1000;
+      try {
+        const exp = JSON.parse(Buffer.from(access.split('.')[1], 'base64url').toString()).exp;
+        if (Number.isFinite(exp)) expires = Math.max(exp * 1000 - 30000, Date.now() + 5000);
+      } catch { /* not a readable JWT; keep the default */ }
+      alrahuzJwtValue = access;
+      alrahuzJwtExpires = expires;
+    })().finally(() => { alrahuzJwtLogin = null; });
+  }
+
+  await alrahuzJwtLogin;
+  return `Bearer ${alrahuzJwtValue}`;
+}
+
 async function alrahuzRequest(path, { body, mode = alrahuzMode() } = {}) {
-  const token = alrahuzToken();
-  if (!token) throw new Error('ALRAHUZ_API_TOKEN is not configured.');
+  if (!alrahuzReady()) throw new Error('Alrahuz is not configured. Set ALRAHUZ_API_TOKEN, or ALRAHUZ_USERNAME and ALRAHUZ_PASSWORD.');
 
   const call = async (callPath, init = {}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
     try {
-      const response = await fetch(`${ALRAHUZ_BASE_URL}${callPath}`, {
+      const send = async force => fetch(`${ALRAHUZ_BASE_URL}${callPath}`, {
         ...init,
-        headers: { Authorization: `Token ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: { Authorization: await alrahuzAuthorization(force), 'Content-Type': 'application/json', Accept: 'application/json' },
         signal: controller.signal
       });
+      let response = await send(false);
+      // 401 means the request was not processed, so one fresh sign-in and a retry is safe.
+      if (response.status === 401 && !alrahuzToken()) response = await send(true);
       let payload = null;
       try { payload = await response.json(); } catch { /* unreadable reply */ }
       return { response, payload };
@@ -283,7 +333,7 @@ async function logAlrahuzNetworks() {
   for (const path of ['/api/network/', '/api/v1/networks/']) {
     try {
       const response = await fetch(`${ALRAHUZ_BASE_URL}${path}`, {
-        headers: { Authorization: `Token ${alrahuzToken()}`, Accept: 'application/json' },
+        headers: { Authorization: await alrahuzAuthorization(), Accept: 'application/json' },
         signal: AbortSignal.timeout(15000)
       });
       const text = (await response.text()).replace(/\s+/g, ' ');
@@ -1092,7 +1142,7 @@ async function syncAlrahuzPlans(db) {
   const cleanNet = v => NET[String(v || '').toUpperCase().replace(/_?PLANS?$/, '').replace(/\s+/g, '')] || null;
 
   const response = await fetch(`${ALRAHUZ_BASE_URL}/api/get/network/`, {
-    headers: { Authorization: `Token ${alrahuzToken()}`, Accept: 'application/json' },
+    headers: { Authorization: await alrahuzAuthorization(), Accept: 'application/json' },
     signal: AbortSignal.timeout(20000)
   });
   const text = await response.text();
@@ -1111,7 +1161,11 @@ async function syncAlrahuzPlans(db) {
     if (!node || typeof node !== 'object') return;
     const amount = Number(node.plan_amount ?? node.amount ?? node.price);
     const id = node.id ?? node.plan_id;
-    const size = node.plan ?? node.size ?? node.plan_name ?? node.name;
+    // In Alrahuz's own records "plan" is a plan ID (for example 583) and the size sits in "plan_name"
+    // ("1000.0MB"), so take the first field that actually looks like a size.
+    const size = [node.plan_name, node.size, node.plan, node.name]
+      .map(v => (v === undefined || v === null ? '' : String(v)))
+      .find(v => /\d\s*(?:MB|GB|TB)/i.test(v));
     if (id !== undefined && Number.isFinite(amount) && size !== undefined) {
       const netId = [node.network_id, node.network, ctx.id].map(Number).find(n => Number.isInteger(n) && n > 0 && n < 10000);
       rows.push({
@@ -1239,11 +1293,11 @@ async function syncPairgatePlans(db, pauseMs = 6000) {
 }
 
 export default function registerDataAirtime({ app, db, authenticatedUid, requireAdmin }) {
-  if (process.env.LOG_ALRAHUZ_NETWORKS === 'yes' && alrahuzToken()) logAlrahuzNetworks();
+  if (process.env.LOG_ALRAHUZ_NETWORKS === 'yes' && alrahuzReady()) logAlrahuzNetworks();
   if (process.env.REMOVE_MELE_PLANS === 'yes') {
     disableMelePlans(db).catch(error => console.error('[MELE PLANS] error:', error.message));
   }
-  if (process.env.SYNC_ALRAHUZ_PLANS === 'yes' && alrahuzToken()) {
+  if (process.env.SYNC_ALRAHUZ_PLANS === 'yes' && alrahuzReady()) {
     syncAlrahuzPlans(db).catch(error => console.error('[ALRAHUZ SYNC] error:', error.message));
   }
   if (process.env.SYNC_PAIRGATE_PLANS === 'yes') {
@@ -1411,9 +1465,9 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
       }
 
       if (String(req.query.provider || '').toLowerCase() === 'alrahuz') {
-        if (!alrahuzToken()) throw new Error('Alrahuz is not configured.');
+        if (!alrahuzReady()) throw new Error('Alrahuz is not configured.');
         const response = await fetch(`${ALRAHUZ_BASE_URL}/api/v1/wallet-balance/`, {
-          headers: { Authorization: `Token ${alrahuzToken()}`, Accept: 'application/json' },
+          headers: { Authorization: await alrahuzAuthorization(), Accept: 'application/json' },
           signal: AbortSignal.timeout(15000)
         });
         const body = await response.json().catch(() => ({}));
