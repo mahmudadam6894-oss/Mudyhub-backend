@@ -1288,6 +1288,13 @@ async function syncPairgatePlans(db, pauseMs = 6000) {
   // The hand-made test plan would show twice, so switch it off once the real copy exists.
   if (updates['900015'] && existing['9001']?.provider === 'PAIRGATE') updates['9001/enabled'] = false;
 
+  // Both syncs start at boot. Re-read the on/off switches just before saving, so a plan the Alrahuz sync
+  // switched off in the meantime (a replaced 1-day plan) is not switched back on by this older snapshot.
+  const fresh = (await root.once('value')).val() || {};
+  for (const [key, plan] of Object.entries(updates)) {
+    if (plan && typeof plan === 'object' && fresh[key]?.enabled === false) plan.enabled = false;
+  }
+
   if (count) await root.update(updates);
   console.log(`[PAIRGATE SYNC] finished: ${count} plans saved.`);
 }
