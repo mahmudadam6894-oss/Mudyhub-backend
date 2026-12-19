@@ -1140,6 +1140,9 @@ async function disableMelePlans(db) {
 async function syncAlrahuzPlans(db) {
   const NET = { MTN: 'MTN', GLO: 'GLO', AIRTEL: 'AIRTEL', '9MOBILE': '9MOBILE', ETISALAT: '9MOBILE' };
   const cleanNet = v => NET[String(v || '').toUpperCase().replace(/_?PLANS?$/, '').replace(/\s+/g, '')] || null;
+  // The result is also saved at serviceCatalog/syncStatus/alrahuz, so it can be read in the Firebase console.
+  const saveStatus = (state, message, extra = {}) =>
+    db.ref('serviceCatalog/syncStatus/alrahuz').set({ at: Date.now(), state, message: String(message).slice(0, 300), ...extra }).catch(() => {});
 
   const response = await fetch(`${ALRAHUZ_BASE_URL}/api/get/network/`, {
     headers: { Authorization: await alrahuzAuthorization(), Accept: 'application/json' },
@@ -1150,6 +1153,7 @@ async function syncAlrahuzPlans(db) {
   try { body = JSON.parse(text); } catch { /* not JSON */ }
   if (!response.ok || !body) {
     console.log('[ALRAHUZ SYNC] could not read the plan list:', response.status, text.replace(/\s+/g, ' ').slice(0, 300));
+    await saveStatus('failed', `Alrahuz replied HTTP ${response.status}: ${text.replace(/\s+/g, ' ').slice(0, 200)}`);
     return;
   }
 
@@ -1225,7 +1229,12 @@ async function syncAlrahuzPlans(db) {
 
   if (count) await root.update(updates);
   if (retired) console.log(`[ALRAHUZ SYNC] switched off ${retired} Pairgate 1-day plans (replaced by Alrahuz).`);
-  if (!count) console.log('[ALRAHUZ SYNC] no plans recognised. Reply started with:', text.replace(/\s+/g, ' ').slice(0, 800));
+  if (!count) {
+    console.log('[ALRAHUZ SYNC] no plans recognised. Reply started with:', text.replace(/\s+/g, ' ').slice(0, 800));
+    await saveStatus('failed', `No plans recognised. Reply began: ${text.replace(/\s+/g, ' ').slice(0, 200)}`);
+  } else {
+    await saveStatus('ok', `${count} plans saved, ${skipped} skipped, ${retired} Pairgate 1-day plans switched off.`, { plans: count, skipped, retired });
+  }
   console.log(`[ALRAHUZ SYNC] finished: ${count} plans saved, ${skipped} rows skipped.`);
 }
 
@@ -1304,8 +1313,18 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
   if (process.env.REMOVE_MELE_PLANS === 'yes') {
     disableMelePlans(db).catch(error => console.error('[MELE PLANS] error:', error.message));
   }
-  if (process.env.SYNC_ALRAHUZ_PLANS === 'yes' && alrahuzReady()) {
-    syncAlrahuzPlans(db).catch(error => console.error('[ALRAHUZ SYNC] error:', error.message));
+  if (process.env.SYNC_ALRAHUZ_PLANS === 'yes') {
+    const saveFailure = message =>
+      db.ref('serviceCatalog/syncStatus/alrahuz').set({ at: Date.now(), state: 'failed', message: String(message).slice(0, 300) }).catch(() => {});
+    if (!alrahuzReady()) {
+      console.error('[ALRAHUZ SYNC] skipped: set ALRAHUZ_API_TOKEN, or ALRAHUZ_USERNAME and ALRAHUZ_PASSWORD, on Render.');
+      saveFailure('Skipped: no ALRAHUZ_API_TOKEN, or ALRAHUZ_USERNAME and ALRAHUZ_PASSWORD, is set on Render.');
+    } else {
+      syncAlrahuzPlans(db).catch(error => {
+        console.error('[ALRAHUZ SYNC] error:', error.message);
+        saveFailure(error.message || 'Unknown error');
+      });
+    }
   }
   if (process.env.SYNC_PAIRGATE_PLANS === 'yes') {
     syncPairgatePlans(db).catch(error => console.error('[PAIRGATE SYNC] error:', error.message));
