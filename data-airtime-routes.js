@@ -10,7 +10,7 @@ const PIN_LOCK_MS = 15 * 60 * 1000;
 const ORDER_ID_PATTERN = /^vtu_[a-f0-9]{32}$/;
 const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 // Pairgate plans are usable only when its key is set on the server.
-const ALRAHUZ_BASE_URL = 'https://alrahuz.com';
+const ALRAHUZ_BASE_URL = 'https://www.alrahuzdata.com.ng';
 const alrahuzToken = () => String(process.env.ALRAHUZ_API_TOKEN || '').trim();
 const alrahuzLogin = () => ({
   username: String(process.env.ALRAHUZ_USERNAME || '').trim(),
@@ -1083,11 +1083,20 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 
 // Selling price = cost + margin. Margin is the smaller of 10% of cost and the larger of N20 and 4% of cost.
 // Above N2,400 the margin is raised to 2% + N110 (never above 10%) so a Paystack top-up fee does not eat it.
-// 1-day plans get a small flat margin instead (DAILY_MARGIN_NAIRA on Render, default N5), so a N90 cost sells at N95.
-function sellingPriceFor(cost, days) {
-  if (days === 1) {
-    const flat = Number(process.env.DAILY_MARGIN_NAIRA);
-    return Math.ceil(cost + (Number.isFinite(flat) && flat >= 0 ? flat : 5));
+// Size in MB from text like "75MB", "1.5GB" or "2GB (CG)". Null when no size is found.
+function sizeInMB(text) {
+  const m = String(text || '').match(/(\d+(?:\.\d+)?)\s*(MB|GB|TB)/i);
+  if (!m) return null;
+  const value = Number(m[1]);
+  const unit = m[2].toUpperCase();
+  return unit === 'MB' ? value : unit === 'GB' ? value * 1000 : value * 1000000;
+}
+
+function sellingPriceFor(cost, days, sizeMb = null) {
+  // Plans of 250MB or less (75MB, 110MB, 200MB...) get a tiny margin so customers see low prices.
+  if (sizeMb !== null && sizeMb <= 250) {
+    const small = Number(process.env.SMALL_PLAN_MARGIN_NAIRA);
+    return Math.ceil(cost + (Number.isFinite(small) && small >= 0 ? small : 3));
   }
   const tenPercent = cost * 0.10;
   const floor = Math.max(20, cost * 0.04, cost >= 2400 ? cost * 0.02 + 110 : 0);
@@ -1227,7 +1236,7 @@ async function syncAlrahuzPlans(db) {
       providerPlanId: Number(row.id),
       providerNetworkId: row.netId,
       providerCost: row.cost,
-      sellingPrice: sellingPriceFor(row.cost, days),
+      sellingPrice: sellingPriceFor(row.cost, days, sizeInMB(cleanSize(row.size, row.validity))),
       enabled: existing[key]?.enabled !== false,
       verified: true
     };
@@ -1299,7 +1308,7 @@ async function syncPairgatePlans(db, pauseMs = 6000) {
             validity: days > 0 ? `${days} Days` : null,
             providerPlanId: Number(id),
             providerCost: cost,
-            sellingPrice: sellingPriceFor(cost),
+            sellingPrice: sellingPriceFor(cost, Number(plan.duration) || null, sizeInMB(plan.name)),
             enabled: existing[key]?.enabled !== false,
             verified: true
           };
@@ -1325,7 +1334,158 @@ async function syncPairgatePlans(db, pauseMs = 6000) {
   console.log(`[PAIRGATE SYNC] finished: ${count} plans saved.`);
 }
 
+// Asks the provider about an order that has not finished, and completes or refunds it only when the
+// provider itself confirms the result. Used by the customer's status check and by the background job.
+async function settleOrderWithProvider(db, uid, order, orderRef) {
+      // AUDIT FIX: an order stuck in 'processing' (server restarted after the debit) older than 2 minutes
+      // is also checked with the provider. It is only completed/refunded when MELE itself confirms the outcome.
+      const staleProcessing = order.status === 'processing' && now() - Number(order.createdAt || 0) > 120000;
+
+      // Each order is checked only with the provider that received it.
+      // Pairgate can be checked only once it has given us its TRX reference code.
+      const isPairgateOrder = order.provider === 'PAIRGATE_DATA' &&
+        String(order.providerReference || '').startsWith('TRX');
+      const isAlrahuzOrder = order.provider === 'ALRAHUZ_DATA' &&
+        !!order.providerReference && !String(order.providerReference).startsWith('MH_');
+      const isMeleOrder = !order.provider || order.provider === 'MELE_DATA';
+
+      if ((isMeleOrder || isPairgateOrder || isAlrahuzOrder) && (order.status === 'pending' || staleProcessing) && order.providerReference) {
+        const ref = encodeURIComponent(order.providerReference);
+
+        const statusPath = order.kind === 'data'
+          ? `/data/status?ref=${ref}`
+          : (
+              process.env.MELE_AIRTIME_STATUS_PATH
+                ? `${String(process.env.MELE_AIRTIME_STATUS_PATH).trim()}${ref}`
+                : `/airtime/status?ref=${ref}` // AUDIT FIX: documented MELE airtime status endpoint
+            );
+
+        if (statusPath) {
+          try {
+            const result = isPairgateOrder
+              ? await pairgateRequest(`/transaction/status?reference_code=${ref}`)
+              : isAlrahuzOrder
+                ? await alrahuzRequest(order.kind === 'data' ? `/api/data/${ref}` : `/api/topup/${ref}`)
+                : await meleRequest(statusPath);
+
+            if (result.response.ok) {
+              const status = normalizeStatus(result.payload);
+
+              if (status === 'success') {
+                await orderRef.update({
+                  status: 'completed',
+                  providerResponse: snapshotPayload(result.payload),
+                  completedAt: now(),
+                  updatedAt: now()
+                });
+
+                await Promise.allSettled([
+                  db.ref(`users/${uid}/transactions/${order.id}`).update({
+                    status: 'completed',
+                    completedAt: now()
+                  }),
+
+                  db.ref(`walletLedger/${uid}/${order.id}`).update({
+                    status: 'completed'
+                  }),
+
+                  db.ref(`dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`).update({
+                    state: 'completed'
+                  }),
+
+                  notifyOnce(db, uid, `${order.id}_done`, orderNote(order, 'done'))
+                ]);
+
+                order.status = 'completed';
+
+              } else if (status === 'failed') {
+                const message = safeError(
+                  result.payload,
+                  'Provider confirmed the transaction failed.'
+                );
+
+                await orderRef.update({
+                  status: 'failed',
+                  updatedAt: now(),
+                  providerResponse: snapshotPayload(result.payload)
+                });
+
+                const refunded = await refundOnce(db, uid, orderRef, message);
+
+                if (refunded) await notifyOnce(db, uid, `${order.id}_refund`, orderNote(order, 'refund'));
+
+                await db.ref(
+                  `dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`
+                ).update({
+                  state: refunded ? 'refunded' : 'failed'
+                }).catch(() => {});
+
+                order.status = refunded ? 'refunded' : 'pending';
+              }
+            }
+
+          } catch (statusError) {
+            console.error(
+              '[DATA-AIRTIME] Status query failed:',
+              statusError.message
+            );
+          }
+        }
+      }
+
+  return order;
+}
+
+const OPEN_STATUSES = ['pending', 'creating', 'processing'];
+
+// Every few minutes, re-check open orders that already have a provider reference.
+async function autoCheckOpenOrders(db) {
+  const snap = await db.ref('dataAirtimeOrders').once('value');
+  const jobs = [];
+  snap.forEach(userSnap => {
+    userSnap.forEach(child => {
+      const o = child.val();
+      const age = now() - Number(o?.createdAt || 0);
+      if (o?.id && OPEN_STATUSES.includes(o.status) && age > 120000 && age < 10 * 24 * 3600 * 1000) {
+        jobs.push({ uid: userSnap.key, order: o });
+      }
+    });
+  });
+  for (const { uid, order } of jobs.slice(0, 20)) {
+    try {
+      await settleOrderWithProvider(db, uid, order, db.ref(`dataAirtimeOrders/${uid}/${order.id}`));
+    } catch (error) {
+      console.error('[DATA-AIRTIME] Auto-check failed for', order.id, error.message);
+    }
+  }
+}
+
+// Shows only the cheapest plain-size plan for each network, size and validity (Firebase is not changed).
+// Bundles with extras ("+ YouTube", "+ minutes") and plans with no clear size or validity are always kept.
+// Turn off with DEDUPE_PLANS=no on Render.
+function cheapestPerPlan(plans) {
+  if (String(process.env.DEDUPE_PLANS || '').toLowerCase() === 'no') return plans;
+  const PLAIN = /^\s*\d+(?:\.\d+)?\s*(?:MB|GB|TB)\s*(?:\([^)]*\))?\s*$/i;
+  const kept = [];
+  const best = new Map();
+  for (const p of plans) {
+    const mb = sizeInMB(p.name);
+    const days = daysFromValidity(p.validity);
+    if (mb === null || !days || !PLAIN.test(String(p.name || ''))) { kept.push(p); continue; }
+    const key = `${p.network}|${mb}|${days}`;
+    const cur = best.get(key);
+    if (!cur || p.price < cur.price || (p.price === cur.price && String(p.id) < String(cur.id))) best.set(key, p);
+  }
+  return [...kept, ...best.values()];
+}
+
 export default function registerDataAirtime({ app, db, authenticatedUid, requireAdmin }) {
+  if (String(process.env.AUTO_CHECK_ORDERS || '').toLowerCase() !== 'no') {
+    const timer = setInterval(() => {
+      autoCheckOpenOrders(db).catch(error => console.error('[DATA-AIRTIME] Auto-check error:', error.message));
+    }, 3 * 60 * 1000);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
   if (process.env.LOG_ALRAHUZ_NETWORKS === 'yes' && alrahuzReady()) logAlrahuzNetworks();
   if (process.env.REMOVE_MELE_PLANS === 'yes') {
     disableMelePlans(db).catch(error => console.error('[MELE PLANS] error:', error.message));
@@ -1426,7 +1586,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
           currency: 'NGN'
         }));
 
-      return res.json({ ok: true, plans });
+      return res.json({ ok: true, plans: cheapestPerPlan(plans) });
 
     } catch (error) {
       console.error('[DATA-AIRTIME] Plans error:', error);
@@ -1806,6 +1966,125 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
   });
 
   // ==========================================================================
+  // SUPER ADMIN: ORDERS THAT NEED ATTENTION, AND SETTLING THEM BY HAND
+  // ==========================================================================
+  const superActor = async (req, res) => {
+    if (typeof requireAdmin !== 'function') {
+      res.status(403).json({ ok: false, error: 'Admin authorization is unavailable.' });
+      return null;
+    }
+    const actor = await requireAdmin(req);
+    if (actor.role !== 'super_admin') {
+      res.status(403).json({ ok: false, error: 'Super Admin access required.' });
+      return null;
+    }
+    return actor;
+  };
+
+  app.get('/api/data-airtime/admin/attention', async (req, res) => {
+    try {
+      const actor = await superActor(req, res);
+      if (!actor) return;
+
+      const minutes = Math.max(1, Math.min(1440, Number(req.query.minutes) || 5));
+      const cutoff = now() - minutes * 60000;
+      const snap = await db.ref('dataAirtimeOrders').once('value');
+      const items = [];
+
+      snap.forEach(userSnap => {
+        userSnap.forEach(child => {
+          const o = child.val();
+          if (!o?.id || !OPEN_STATUSES.includes(o.status) || Number(o.createdAt || 0) > cutoff) return;
+          items.push({
+            uid: userSnap.key,
+            id: o.id,
+            kind: o.kind,
+            network: o.network,
+            description: o.description,
+            phone: o.phone,
+            amount: o.customerAmount,
+            provider: String(o.provider || 'MELE').replace(/_(DATA|AIRTIME)$/, ''),
+            status: o.status,
+            mode: o.mode,
+            createdAt: o.createdAt,
+            providerReference: o.providerReference || '',
+            providerMessage: o.providerMessage || ''
+          });
+        });
+      });
+
+      items.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+      return res.json({ ok: true, count: items.length, items: items.slice(0, 50) });
+    } catch (error) {
+      return res.status(error.message === 'Unauthorized' ? 401 : 500).json({
+        ok: false,
+        error: error.message || 'Could not load orders.'
+      });
+    }
+  });
+
+  app.post('/api/data-airtime/admin/orders/resolve', async (req, res) => {
+    try {
+      const actor = await superActor(req, res);
+      if (!actor) return;
+
+      const uid = String(req.body?.uid || '');
+      const orderId = String(req.body?.orderId || '');
+      const outcome = String(req.body?.outcome || '');
+
+      if (!/^[A-Za-z0-9_-]{6,128}$/.test(uid) || !ORDER_ID_PATTERN.test(orderId) || !['delivered', 'refund'].includes(outcome)) {
+        return res.status(400).json({ ok: false, error: 'Invalid request.' });
+      }
+
+      const orderRef = db.ref(`dataAirtimeOrders/${uid}/${orderId}`);
+      const order = (await orderRef.once('value')).val();
+
+      if (!order) return res.status(404).json({ ok: false, error: 'Order not found.' });
+      if (!OPEN_STATUSES.includes(order.status)) {
+        return res.status(409).json({ ok: false, error: 'This order is already settled.' });
+      }
+      if (now() - Number(order.createdAt || 0) < 120000) {
+        return res.status(409).json({ ok: false, error: 'Wait 2 minutes before settling a new order.' });
+      }
+
+      const by = String(actor.uid || actor.id || actor.email || 'super_admin');
+      await db.ref(`dataAirtimeAdminActions/${orderId}`).set({ by, outcome, at: now() });
+
+      if (outcome === 'delivered') {
+        await orderRef.update({
+          status: 'completed',
+          providerMessage: 'Marked delivered by admin after checking the provider.',
+          completedAt: now(),
+          updatedAt: now()
+        });
+        await Promise.allSettled([
+          db.ref(`users/${uid}/transactions/${orderId}`).update({ status: 'completed', completedAt: now() }),
+          db.ref(`walletLedger/${uid}/${orderId}`).update({ status: 'completed' }),
+          db.ref(`dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`).update({ state: 'completed' }),
+          notifyOnce(db, uid, `${orderId}_done`, orderNote(order, 'done'))
+        ]);
+        return res.json({ ok: true, status: 'completed' });
+      }
+
+      await orderRef.update({
+        status: 'failed',
+        providerMessage: 'Refunded by admin.',
+        updatedAt: now()
+      });
+      const refunded = await refundOnce(db, uid, orderRef, 'Refunded by admin.');
+      if (refunded) await notifyOnce(db, uid, `${orderId}_refund`, orderNote(order, 'refund'));
+      await db.ref(`dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`)
+        .update({ state: refunded ? 'refunded' : 'failed' }).catch(() => {});
+      return res.json({ ok: true, status: refunded ? 'refunded' : 'pending' });
+    } catch (error) {
+      return res.status(error.message === 'Unauthorized' ? 401 : 500).json({
+        ok: false,
+        error: error.message || 'Could not settle the order.'
+      });
+    }
+  });
+
+  // ==========================================================================
   // CUSTOMER: CHECK ONE TRANSACTION
   // ==========================================================================
   app.get('/api/data-airtime/transactions/:orderId', async (req, res) => {
@@ -1830,101 +2109,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
         });
       }
 
-      // AUDIT FIX: an order stuck in 'processing' (server restarted after the debit) older than 2 minutes
-      // is also checked with the provider. It is only completed/refunded when MELE itself confirms the outcome.
-      const staleProcessing = order.status === 'processing' && now() - Number(order.createdAt || 0) > 120000;
-
-      // Each order is checked only with the provider that received it.
-      // Pairgate can be checked only once it has given us its TRX reference code.
-      const isPairgateOrder = order.provider === 'PAIRGATE_DATA' &&
-        String(order.providerReference || '').startsWith('TRX');
-      const isAlrahuzOrder = order.provider === 'ALRAHUZ_DATA' &&
-        !!order.providerReference && !String(order.providerReference).startsWith('MH_');
-      const isMeleOrder = !order.provider || order.provider === 'MELE_DATA';
-
-      if ((isMeleOrder || isPairgateOrder || isAlrahuzOrder) && (order.status === 'pending' || staleProcessing) && order.providerReference) {
-        const ref = encodeURIComponent(order.providerReference);
-
-        const statusPath = order.kind === 'data'
-          ? `/data/status?ref=${ref}`
-          : (
-              process.env.MELE_AIRTIME_STATUS_PATH
-                ? `${String(process.env.MELE_AIRTIME_STATUS_PATH).trim()}${ref}`
-                : `/airtime/status?ref=${ref}` // AUDIT FIX: documented MELE airtime status endpoint
-            );
-
-        if (statusPath) {
-          try {
-            const result = isPairgateOrder
-              ? await pairgateRequest(`/transaction/status?reference_code=${ref}`)
-              : isAlrahuzOrder
-                ? await alrahuzRequest(order.kind === 'data' ? `/api/data/${ref}` : `/api/topup/${ref}`)
-                : await meleRequest(statusPath);
-
-            if (result.response.ok) {
-              const status = normalizeStatus(result.payload);
-
-              if (status === 'success') {
-                await orderRef.update({
-                  status: 'completed',
-                  providerResponse: snapshotPayload(result.payload),
-                  completedAt: now(),
-                  updatedAt: now()
-                });
-
-                await Promise.allSettled([
-                  db.ref(`users/${uid}/transactions/${order.id}`).update({
-                    status: 'completed',
-                    completedAt: now()
-                  }),
-
-                  db.ref(`walletLedger/${uid}/${order.id}`).update({
-                    status: 'completed'
-                  }),
-
-                  db.ref(`dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`).update({
-                    state: 'completed'
-                  }),
-
-                  notifyOnce(db, uid, `${order.id}_done`, orderNote(order, 'done'))
-                ]);
-
-                order.status = 'completed';
-
-              } else if (status === 'failed') {
-                const message = safeError(
-                  result.payload,
-                  'Provider confirmed the transaction failed.'
-                );
-
-                await orderRef.update({
-                  status: 'failed',
-                  updatedAt: now(),
-                  providerResponse: snapshotPayload(result.payload)
-                });
-
-                const refunded = await refundOnce(db, uid, orderRef, message);
-
-                if (refunded) await notifyOnce(db, uid, `${order.id}_refund`, orderNote(order, 'refund'));
-
-                await db.ref(
-                  `dataAirtimeIdempotency/${uid}/${order.idempotencyKey}`
-                ).update({
-                  state: refunded ? 'refunded' : 'failed'
-                }).catch(() => {});
-
-                order.status = refunded ? 'refunded' : 'pending';
-              }
-            }
-
-          } catch (statusError) {
-            console.error(
-              '[DATA-AIRTIME] Status query failed:',
-              statusError.message
-            );
-          }
-        }
-      }
+      await settleOrderWithProvider(db, uid, order, orderRef);
 
       return res.json({
         ok: true,
