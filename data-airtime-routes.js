@@ -10,7 +10,7 @@ const PIN_LOCK_MS = 15 * 60 * 1000;
 const ORDER_ID_PATTERN = /^vtu_[a-f0-9]{32}$/;
 const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 // Pairgate plans are usable only when its key is set on the server.
-const ALRAHUZ_BASE_URL = 'https://alrahuzdata.com.ng';
+const ALRAHUZ_BASE_URL = 'https://alrahuz.com';
 const alrahuzToken = () => String(process.env.ALRAHUZ_API_TOKEN || '').trim();
 const alrahuzLogin = () => ({
   username: String(process.env.ALRAHUZ_USERNAME || '').trim(),
