@@ -1157,28 +1157,43 @@ async function syncAlrahuzPlans(db) {
     return;
   }
 
-  // The reply is grouped by network (an object keyed by network, or a list of networks), so walk it
-  // and collect every row that looks like a plan.
+  // The reply is grouped by network: { "MTN": { network_info: {...}, data_plans: [ {...}, ... ] }, ... }.
+  // Walk it and collect every row that looks like a plan.
   const rows = [];
+  let firstRaw = null;
+  // Each plan carries one price per account type (plan_amount, Super_price, api_price, ...). plan_amount is used
+  // unless ALRAHUZ_PRICE_FIELD names another one (for example api_price after an upgrade to an API account).
+  const priceField = /^[A-Za-z_]{3,40}$/.test(String(process.env.ALRAHUZ_PRICE_FIELD || '').trim())
+    ? String(process.env.ALRAHUZ_PRICE_FIELD).trim()
+    : null;
+  const TYPE_WORDS = /^(?:SME\s?\d?|GIFTING|CORPORATE\s*GIFTING|CG|AWOOF|DATA\s*SHARE|DATA\s*COUPONS?)$/i;
   const walk = (node, ctx) => {
     if (Array.isArray(node)) return node.forEach(item => walk(item, ctx));
     if (!node || typeof node !== 'object') return;
-    const amount = Number(node.plan_amount ?? node.amount ?? node.price);
+    const amount = Number((priceField ? node[priceField] : undefined) ?? node.plan_amount ?? node.amount ?? node.price);
     const id = node.id ?? node.plan_id;
-    // In Alrahuz's own records "plan" is a plan ID (for example 583) and the size sits in "plan_name"
-    // ("1000.0MB"), so take the first field that actually looks like a size.
-    const size = [node.plan_name, node.size, node.plan, node.name]
+    // Size is plan_size + plan_Volume ("75.0" + "MB"). Older shapes keep it in plan_name ("1000.0MB"), where
+    // "plan" can be a plan ID, so only a field that really looks like a size is accepted.
+    const volume = String(node.plan_Volume ?? node.plan_volume ?? '').trim();
+    const size = [node.plan_size !== undefined && volume ? `${node.plan_size} ${volume}` : '', node.plan_name, node.size, node.plan, node.name]
       .map(v => (v === undefined || v === null ? '' : String(v)))
       .find(v => /\d\s*(?:MB|GB|TB)/i.test(v));
     if (id !== undefined && Number.isFinite(amount) && size !== undefined) {
+      if (!firstRaw) firstRaw = node;
+      const strings = Object.entries(node).filter(([, v]) => typeof v === 'string').map(([k, v]) => [k, v.trim()]);
+      const typeText = strings.find(([, v]) => TYPE_WORDS.test(v));
+      const validityText =
+        strings.find(([k, v]) => /valid|duration|expir|month|day/i.test(k) && /\d/.test(v)) ||
+        strings.find(([, v]) => /\d+\s*(?:days?|daily|weeks?|months?)/i.test(v));
       const netId = [node.network_id, node.network, ctx.id].map(Number).find(n => Number.isInteger(n) && n > 0 && n < 10000);
+      const rawType = typeText ? typeText[1] : (typeof node.plan_type === 'string' ? node.plan_type : typeof node.type === 'string' ? node.type : '');
       rows.push({
         id: String(id),
         net: cleanNet(node.plan_network ?? node.network_name) || ctx.net,
         netId,
-        type: String(node.plan_type ?? node.type ?? '').replace(/\s+/g, ' ').trim().toUpperCase() || null,
+        type: rawType.replace(/\s+/g, ' ').trim().toUpperCase() || null,
         size: String(size).trim(),
-        validity: String(node.month_validate ?? node.validity ?? '').trim() || null,
+        validity: (validityText ? validityText[1] : String(node.month_validate ?? node.validity ?? '')).trim() || null,
         cost: amount
       });
       return;
@@ -1188,6 +1203,8 @@ async function syncAlrahuzPlans(db) {
     for (const [key, value] of Object.entries(node)) walk(value, { net: cleanNet(key) || next.net, id: next.id });
   };
   walk(body, { net: null, id: null });
+  // A short look at one plan (empty fields left out), saved with the result so mistakes are easy to spot.
+  const compact = value => JSON.stringify(value, (k, v) => (v === null || v === '' ? undefined : v)) || '';
 
   const root = db.ref('serviceCatalog/dataPlans');
   const existing = (await root.once('value')).val() || {};
@@ -1230,10 +1247,10 @@ async function syncAlrahuzPlans(db) {
   if (count) await root.update(updates);
   if (retired) console.log(`[ALRAHUZ SYNC] switched off ${retired} Pairgate 1-day plans (replaced by Alrahuz).`);
   if (!count) {
-    console.log('[ALRAHUZ SYNC] no plans recognised. Reply started with:', text.replace(/\s+/g, ' ').slice(0, 800));
-    await saveStatus('failed', `No plans recognised. Reply began: ${text.replace(/\s+/g, ' ').slice(0, 200)}`);
+    console.log('[ALRAHUZ SYNC] no plans recognised. Reply started with:', compact(body).slice(0, 900));
+    await saveStatus('failed', `No plans recognised. Reply began: ${compact(body).slice(0, 250)}`);
   } else {
-    await saveStatus('ok', `${count} plans saved, ${skipped} skipped, ${retired} Pairgate 1-day plans switched off.`, { plans: count, skipped, retired });
+    await saveStatus('ok', `${count} plans saved, ${skipped} skipped, ${retired} Pairgate 1-day plans switched off.`, { plans: count, skipped, retired, sample: compact(firstRaw).slice(0, 700) });
   }
   console.log(`[ALRAHUZ SYNC] finished: ${count} plans saved, ${skipped} rows skipped.`);
 }
