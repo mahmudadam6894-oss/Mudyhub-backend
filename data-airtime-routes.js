@@ -10,7 +10,7 @@ const PIN_LOCK_MS = 15 * 60 * 1000;
 const ORDER_ID_PATTERN = /^vtu_[a-f0-9]{32}$/;
 const PAIRGATE_BASE_URL = 'https://pairgate.com/api/v1';
 // Pairgate plans are usable only when its key is set on the server.
-const ALRAHUZ_BASE_URL = 'https://www.alrahuzdata.com.ng';
+const ALRAHUZ_BASE_URL = 'https://alrahuzdata.com.ng';
 const alrahuzToken = () => String(process.env.ALRAHUZ_API_TOKEN || '').trim();
 const isConnected = provider => provider === 'MELE' ||
   (provider === 'PAIRGATE' && !!String(process.env.PAIRGATE_API_KEY || '').trim()) ||
@@ -24,11 +24,11 @@ const isOfferable = provider => {
 };
 // Alrahuz has no test endpoint, so test mode only checks the token with a read-only balance call and sends nothing.
 const alrahuzMode = () => String(process.env.ALRAHUZ_MODE || 'test').toLowerCase() === 'live' ? 'live' : 'test';
-// Which provider sells airtime. Set AIRTIME_PROVIDER=PAIRGATE on Render to use Pairgate; otherwise MELE.
-const airtimeProvider = () =>
-  String(process.env.AIRTIME_PROVIDER || '').trim().toUpperCase() === 'PAIRGATE' && isConnected('PAIRGATE')
-    ? 'PAIRGATE'
-    : 'MELE';
+// Which provider sells airtime. Set AIRTIME_PROVIDER=ALRAHUZ (or PAIRGATE) on Render; otherwise MELE.
+const airtimeProvider = () => {
+  const choice = String(process.env.AIRTIME_PROVIDER || '').trim().toUpperCase();
+  return (choice === 'PAIRGATE' || choice === 'ALRAHUZ') && isConnected(choice) ? choice : 'MELE';
+};
 // Anything other than "live" is test mode (no real data is sent).
 const pairgateMode = () => String(process.env.PAIRGATE_MODE || 'test').toLowerCase() === 'live' ? 'live' : 'test';
 // A plan with no provider field is an existing MELE plan.
@@ -245,6 +245,37 @@ async function alrahuzRequest(path, { body, mode = alrahuzMode() } = {}) {
   // An unreadable success reply is doubtful, so it stays pending.
   if (!payload && response.status < 400) return alrahuzResult(502, {}, mode, isStatusCheck);
   return alrahuzResult(response.status, payload || {}, mode, isStatusCheck);
+}
+
+// What the provider charges us for airtime, as a percent of face value (98 means N98 for N100 of airtime).
+// Alrahuz: the "Smart Earner" rates from its pricing page; override with ALRAHUZ_AIRTIME_RATES, for example
+// "MTN:98,GLO:94,9MOBILE:95,AIRTEL:98". Other providers use one flat AIRTIME_DISCOUNT_PERCENT. Null means unknown.
+function airtimeCostPercent(provider, network) {
+  if (provider === 'ALRAHUZ') {
+    const table = { MTN: 98, GLO: 94, '9MOBILE': 95, AIRTEL: 98 };
+    for (const pair of String(process.env.ALRAHUZ_AIRTIME_RATES || '').split(',')) {
+      const [name, value] = pair.split(':').map(x => x.trim());
+      if (name && value !== undefined && Number.isFinite(Number(value))) table[name.toUpperCase()] = Number(value);
+    }
+    const rate = table[network];
+    return Number.isFinite(rate) && rate > 50 && rate <= 100 ? rate : null;
+  }
+  const flat = Number(process.env.AIRTIME_DISCOUNT_PERCENT);
+  return process.env.AIRTIME_DISCOUNT_PERCENT && Number.isFinite(flat) && flat >= 0 && flat < 50 ? 100 - flat : null;
+}
+
+// Alrahuz airtime needs its own network ID. Taken from ALRAHUZ_NETWORK_IDS (for example
+// "MTN:1,GLO:2,9MOBILE:3,AIRTEL:4") when set, otherwise from any synced Alrahuz plan on that network.
+async function alrahuzAirtimeNetworkId(db, network) {
+  const fromEnv = String(process.env.ALRAHUZ_NETWORK_IDS || '').split(',')
+    .map(pair => pair.split(':').map(x => x.trim()))
+    .find(([name]) => String(name || '').toUpperCase() === network);
+  if (fromEnv && /^\d{1,4}$/.test(fromEnv[1] || '')) return Number(fromEnv[1]);
+
+  const plans = (await db.ref('serviceCatalog/dataPlans').once('value')).val() || {};
+  const match = Object.values(plans).find(p =>
+    planProvider(p) === 'ALRAHUZ' && String(p?.network || '').toUpperCase() === network && /^\d{1,4}$/.test(String(p?.providerNetworkId ?? '')));
+  return match ? Number(match.providerNetworkId) : null;
 }
 
 // Temporary helper: prints Alrahuz network IDs in the Render log when LOG_ALRAHUZ_NETWORKS=yes (read-only).
@@ -634,20 +665,30 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         }
 
         customerAmount = amount;
+        provider = airtimeProvider();
 
-        const discount = Number(process.env.AIRTIME_DISCOUNT_PERCENT);
-
-        if (
-          process.env.AIRTIME_DISCOUNT_PERCENT &&
-          Number.isFinite(discount) &&
-          discount >= 0 &&
-          discount < 50
-        ) {
-          providerCost = Math.round(amount * (1 - discount / 100) * 100) / 100;
+        // providerCost is what the provider charges us. AIRTIME_CUSTOMER_DISCOUNT_PERCENT (for example 1) is the
+        // share of that saving passed on to the customer, never more than the saving itself. The price is
+        // rounded up to whole naira because refunds only work on whole-naira amounts.
+        const costPercent = airtimeCostPercent(provider, network);
+        if (costPercent !== null) {
+          providerCost = Math.round(amount * costPercent) / 100;
+          const give = Math.min(Number(process.env.AIRTIME_CUSTOMER_DISCOUNT_PERCENT) || 0, 100 - costPercent);
+          if (give > 0) customerAmount = Math.max(1, Math.ceil(Math.round(amount * (100 - give) * 100) / 10000));
         }
 
         description = `${network} airtime ₦${amount}`;
-        provider = airtimeProvider();
+
+        let alrahuzNetworkId = null;
+        if (provider === 'ALRAHUZ') {
+          alrahuzNetworkId = await alrahuzAirtimeNetworkId(db, network);
+          if (!alrahuzNetworkId) {
+            return res.status(503).json({
+              ok: false,
+              error: 'Airtime is not available yet. You have not been charged.'
+            });
+          }
+        }
 
         // MELE's airtime body format should still be verified against its documentation before going live.
         providerBody = provider === 'PAIRGATE'
@@ -657,7 +698,15 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
               recipient: phone,
               reference: providerRequestId
             }
-          : {
+          : provider === 'ALRAHUZ'
+            ? {
+                network: alrahuzNetworkId,
+                mobile_number: phone,
+                amount: String(amount),
+                airtime_type: 'VTU',
+                Ported_number: false
+              }
+            : {
               network,
               phone,
               amount,
@@ -795,7 +844,7 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
         providerResult = provider === 'PAIRGATE'
           ? await pairgateRequest(kind === 'data' ? '/data/purchase' : '/airtime/purchase', { body: providerBody, mode })
           : provider === 'ALRAHUZ'
-            ? await alrahuzRequest('/api/data/', { body: providerBody, mode })
+            ? await alrahuzRequest(kind === 'data' ? '/api/data/' : '/api/topup/', { body: providerBody, mode })
             : await meleRequest(
               kind === 'data' ? '/data' : '/topup',
               { method: 'POST', body: providerBody }
@@ -984,10 +1033,39 @@ function registerPurchaseRoute({ app, db, authenticatedUid, kind }) {
 
 // Selling price = cost + margin. Margin is the smaller of 10% of cost and the larger of N20 and 4% of cost.
 // Above N2,400 the margin is raised to 2% + N110 (never above 10%) so a Paystack top-up fee does not eat it.
-function sellingPriceFor(cost) {
+// 1-day plans get a small flat margin instead (DAILY_MARGIN_NAIRA on Render, default N5), so a N90 cost sells at N95.
+function sellingPriceFor(cost, days) {
+  if (days === 1) {
+    const flat = Number(process.env.DAILY_MARGIN_NAIRA);
+    return Math.ceil(cost + (Number.isFinite(flat) && flat >= 0 ? flat : 5));
+  }
   const tenPercent = cost * 0.10;
   const floor = Math.max(20, cost * 0.04, cost >= 2400 ? cost * 0.02 + 110 : 0);
   return Math.ceil(cost + Math.min(tenPercent, floor));
+}
+
+// Alrahuz writes validity many ways ("1DAY VALIDITY", "1 Daily (75MB)", "30DAYS", "1 month"). Returns whole days or null.
+function daysFromValidity(text) {
+  const t = String(text || '');
+  let m = t.match(/(\d+)\s*(?:days?|daily)/i);
+  if (m) return Number(m[1]);
+  m = t.match(/(\d+)\s*weeks?/i);
+  if (m) return Number(m[1]) * 7;
+  m = t.match(/(\d+)\s*months?/i);
+  if (m) return Number(m[1]) * 30;
+  return null;
+}
+
+// Some Alrahuz rows give a size that disagrees with the size in brackets (for example "0.75 GB" and "(75MB)").
+// The bracketed size is the one that matches the price, so it wins. Result looks like "75MB" or "2GB".
+function cleanSize(size, validity) {
+  const pick = String(validity || '').match(/\(\s*(\d+(?:\.\d+)?)\s*(MB|GB|TB)\s*\)/i) ||
+    String(size || '').match(/(\d+(?:\.\d+)?)\s*(MB|GB|TB)/i);
+  if (!pick) return String(size || '').trim();
+  let value = Number(pick[1]);
+  let unit = pick[2].toUpperCase();
+  if (unit === 'MB' && value >= 1000 && value % 1000 === 0) { value /= 1000; unit = 'GB'; }
+  return `${value}${unit}`;
 }
 
 // Switches every MELE plan off when REMOVE_MELE_PLANS=yes. Nothing is deleted, so a plan can be turned back on.
@@ -1004,6 +1082,97 @@ async function disableMelePlans(db) {
   }
   if (count) await root.update(updates);
   console.log(`[MELE PLANS] switched off ${count} plans.`);
+}
+
+// Copies every Alrahuz data plan into the catalog at cost + margin, when SYNC_ALRAHUZ_PLANS=yes.
+// It only reads Alrahuz's plan list (nothing is bought). Entry names are 800000 + Alrahuz plan ID,
+// so MELE and Pairgate plans are never touched. A plan you switched off by hand stays off.
+async function syncAlrahuzPlans(db) {
+  const NET = { MTN: 'MTN', GLO: 'GLO', AIRTEL: 'AIRTEL', '9MOBILE': '9MOBILE', ETISALAT: '9MOBILE' };
+  const cleanNet = v => NET[String(v || '').toUpperCase().replace(/_?PLANS?$/, '').replace(/\s+/g, '')] || null;
+
+  const response = await fetch(`${ALRAHUZ_BASE_URL}/api/get/network/`, {
+    headers: { Authorization: `Token ${alrahuzToken()}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(20000)
+  });
+  const text = await response.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* not JSON */ }
+  if (!response.ok || !body) {
+    console.log('[ALRAHUZ SYNC] could not read the plan list:', response.status, text.replace(/\s+/g, ' ').slice(0, 300));
+    return;
+  }
+
+  // The reply is grouped by network (an object keyed by network, or a list of networks), so walk it
+  // and collect every row that looks like a plan.
+  const rows = [];
+  const walk = (node, ctx) => {
+    if (Array.isArray(node)) return node.forEach(item => walk(item, ctx));
+    if (!node || typeof node !== 'object') return;
+    const amount = Number(node.plan_amount ?? node.amount ?? node.price);
+    const id = node.id ?? node.plan_id;
+    const size = node.plan ?? node.size ?? node.plan_name ?? node.name;
+    if (id !== undefined && Number.isFinite(amount) && size !== undefined) {
+      const netId = [node.network_id, node.network, ctx.id].map(Number).find(n => Number.isInteger(n) && n > 0 && n < 10000);
+      rows.push({
+        id: String(id),
+        net: cleanNet(node.plan_network ?? node.network_name) || ctx.net,
+        netId,
+        type: String(node.plan_type ?? node.type ?? '').replace(/\s+/g, ' ').trim().toUpperCase() || null,
+        size: String(size).trim(),
+        validity: String(node.month_validate ?? node.validity ?? '').trim() || null,
+        cost: amount
+      });
+      return;
+    }
+    const own = cleanNet(node.name ?? node.network_name ?? node.plan_network);
+    const next = own ? { net: own, id: node.id ?? node.network_id ?? ctx.id } : ctx;
+    for (const [key, value] of Object.entries(node)) walk(value, { net: cleanNet(key) || next.net, id: next.id });
+  };
+  walk(body, { net: null, id: null });
+
+  const root = db.ref('serviceCatalog/dataPlans');
+  const existing = (await root.once('value')).val() || {};
+  const updates = {};
+  let count = 0;
+  let skipped = 0;
+  const dailyNetworks = new Set();
+
+  for (const row of rows) {
+    if (!row.net || !/^\d{1,5}$/.test(row.id) || !(row.cost > 0) || !row.netId) { skipped++; continue; }
+    const key = String(800000 + Number(row.id));
+    const days = daysFromValidity(row.validity);
+    if (days === 1) dailyNetworks.add(row.net);
+    updates[key] = {
+      provider: 'ALRAHUZ',
+      network: row.net,
+      type: row.type,
+      name: cleanSize(row.size, row.validity).slice(0, 80),
+      validity: days ? `${days} Days` : row.validity,
+      providerPlanId: Number(row.id),
+      providerNetworkId: row.netId,
+      providerCost: row.cost,
+      sellingPrice: sellingPriceFor(row.cost, days),
+      enabled: existing[key]?.enabled !== false,
+      verified: true
+    };
+    count++;
+  }
+
+  // Alrahuz's 1-day plans replace Pairgate's 1-day plans on every network where Alrahuz has some.
+  // Nothing is deleted; switch a plan back on in the admin panel if you want it again.
+  let retired = 0;
+  for (const [key, plan] of Object.entries(existing)) {
+    if (plan?.provider === 'PAIRGATE' && plan.enabled !== false && dailyNetworks.has(plan.network) && daysFromValidity(plan.validity) === 1) {
+      updates[`${key}/enabled`] = false;
+      retired++;
+    }
+  }
+
+  if (count) await root.update(updates);
+  if (retired) console.log(`[ALRAHUZ SYNC] switched off ${retired} Pairgate 1-day plans (replaced by Alrahuz).`);
+  if (!count) console.log('[ALRAHUZ SYNC] no plans recognised. Reply started with:', text.replace(/\s+/g, ' ').slice(0, 800));
+  console.log(`[ALRAHUZ SYNC] finished: ${count} plans saved, ${skipped} rows skipped.`);
 }
 
 // Copies every Pairgate data plan into the catalog at cost + 10%, when SYNC_PAIRGATE_PLANS=yes.
@@ -1073,6 +1242,9 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
   if (process.env.LOG_ALRAHUZ_NETWORKS === 'yes' && alrahuzToken()) logAlrahuzNetworks();
   if (process.env.REMOVE_MELE_PLANS === 'yes') {
     disableMelePlans(db).catch(error => console.error('[MELE PLANS] error:', error.message));
+  }
+  if (process.env.SYNC_ALRAHUZ_PLANS === 'yes' && alrahuzToken()) {
+    syncAlrahuzPlans(db).catch(error => console.error('[ALRAHUZ SYNC] error:', error.message));
   }
   if (process.env.SYNC_PAIRGATE_PLANS === 'yes') {
     syncPairgatePlans(db).catch(error => console.error('[PAIRGATE SYNC] error:', error.message));
@@ -1589,7 +1761,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
             const result = isPairgateOrder
               ? await pairgateRequest(`/transaction/status?reference_code=${ref}`)
               : isAlrahuzOrder
-                ? await alrahuzRequest(`/api/data/${ref}`)
+                ? await alrahuzRequest(order.kind === 'data' ? `/api/data/${ref}` : `/api/topup/${ref}`)
                 : await meleRequest(statusPath);
 
             if (result.response.ok) {
