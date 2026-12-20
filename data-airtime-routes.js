@@ -1460,23 +1460,68 @@ async function autoCheckOpenOrders(db) {
   }
 }
 
-// Shows only the cheapest plain-size plan for each network, size and validity (Firebase is not changed).
+// For each network, size and validity band (daily, weekly, monthly, long), shows up to 3 options:
+//   cheapest  - the lowest price
+//   strong    - the cheapest plan of a "stronger" type (STRONG_PLAN_TYPES, default GIFTING then SME)
+//   long      - the longest validity
+// and one extra only when needed so that every provider with that size is represented (so at most 4).
 // Bundles with extras ("+ YouTube", "+ minutes") and plans with no clear size or validity are always kept.
-// Turn off with DEDUPE_PLANS=no on Render.
-function cheapestPerPlan(plans) {
+// Firebase is not changed. Turn off with DEDUPE_PLANS=no on Render.
+function pickPlanOptions(plans) {
   if (String(process.env.DEDUPE_PLANS || '').toLowerCase() === 'no') return plans;
+
   const PLAIN = /^\s*\d+(?:\.\d+)?\s*(?:MB|GB|TB)\s*(?:\([^)]*\))?\s*$/i;
+  const strongTypes = String(process.env.STRONG_PLAN_TYPES || 'GIFTING,SME')
+    .split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
+  const band = days => (days <= 2 ? 'daily' : days <= 10 ? 'weekly' : days <= 45 ? 'monthly' : 'long');
+
   const kept = [];
-  const best = new Map();
+  const groups = new Map();
   for (const p of plans) {
     const mb = sizeInMB(p.name);
     const days = daysFromValidity(p.validity);
     if (mb === null || !days || !PLAIN.test(String(p.name || ''))) { kept.push(p); continue; }
-    const key = `${p.network}|${mb}|${days}`;
-    const cur = best.get(key);
-    if (!cur || p.price < cur.price || (p.price === cur.price && String(p.id) < String(cur.id))) best.set(key, p);
+    const key = `${p.network}|${mb}|${band(days)}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ ...p, _days: days });
   }
-  return [...kept, ...best.values()];
+
+  const byPrice = (a, b) => a.price - b.price || b._days - a._days || String(a.id).localeCompare(String(b.id));
+  const out = [...kept];
+
+  for (const list of groups.values()) {
+    const picked = new Map();
+    const take = (plan, tag) => {
+      if (!plan) return;
+      if (picked.has(plan.id)) picked.get(plan.id).tags.push(tag);
+      else picked.set(plan.id, { plan, tags: [tag] });
+    };
+
+    take([...list].sort(byPrice)[0], 'cheapest');
+
+    for (const type of strongTypes) {
+      const candidate = list
+        .filter(p => String(p.type || '').toUpperCase() === type && !picked.has(p.id))
+        .sort(byPrice)[0];
+      if (candidate) { take(candidate, 'strong'); break; }
+    }
+
+    // Only offer a "long validity" option when it really lasts longer than the options already chosen.
+    const longestPicked = Math.max(...[...picked.values()].map(x => x.plan._days));
+    const longer = [...list]
+      .filter(p => !picked.has(p.id) && p._days > longestPicked)
+      .sort((a, b) => b._days - a._days || byPrice(a, b))[0];
+    take(longer, 'long');
+
+    for (const provider of new Set(list.map(p => p.provider))) {
+      if (![...picked.values()].some(x => x.plan.provider === provider)) {
+        take(list.filter(p => p.provider === provider).sort(byPrice)[0], 'alternative');
+      }
+    }
+
+    for (const { plan, tags } of picked.values()) out.push({ ...plan, tags });
+  }
+  return out;
 }
 
 export default function registerDataAirtime({ app, db, authenticatedUid, requireAdmin }) {
@@ -1551,7 +1596,7 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
       const snap = await db.ref('serviceCatalog/dataPlans').once('value');
       const raw = snap.val() || {};
 
-      const plans = Object.entries(raw)
+      const candidates = Object.entries(raw)
         .map(([id, p]) => ({
           id,
           network: String(p?.network || '').toUpperCase(),
@@ -1576,17 +1621,20 @@ export default function registerDataAirtime({ app, db, authenticatedUid, require
           /^\d{1,10}$/.test(p.providerPlanId) &&
           !(Number.isFinite(p.cost) && p.cost > 0 && p.price < p.cost)
         )
-        .map(p => ({
-          id: p.id,
-          network: p.network,
-          name: p.name,
-          validity: p.validity,
-          type: p.type,
-          price: p.price,
-          currency: 'NGN'
-        }));
+        ;
 
-      return res.json({ ok: true, plans: cheapestPerPlan(plans) });
+      const plans = pickPlanOptions(candidates).map(p => ({
+        id: p.id,
+        network: p.network,
+        name: p.name,
+        validity: p.validity,
+        type: p.type,
+        price: p.price,
+        tags: p.tags || [],
+        currency: 'NGN'
+      }));
+
+      return res.json({ ok: true, plans });
 
     } catch (error) {
       console.error('[DATA-AIRTIME] Plans error:', error);
