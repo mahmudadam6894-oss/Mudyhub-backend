@@ -15,7 +15,22 @@ const SOURCES_BY_LANG = {
     { name: "Punch", category: "education", url: "https://punchng.com/topics/education/feed/" },
     { name: "BBC Sport", category: "sports", url: BBC("sport/football") },
     { name: "Punch", category: "sports", url: "https://punchng.com/topics/sports/feed/" },
+    { name: "Punch", category: "politics", url: "https://punchng.com/topics/politics/feed/" },
+    { name: "Vanguard", category: "politics", url: "https://www.vanguardngr.com/category/politics/feed/" },
+    { name: "Channels TV", category: "politics", url: "https://www.channelstv.com/category/politics/feed/" },
+    { name: "BBC News", category: "politics", url: BBC("news/politics") },
+    { name: "Punch", category: "business", url: "https://punchng.com/topics/business/feed/" },
+    { name: "Premium Times", category: "business", url: "https://www.premiumtimesng.com/category/business/feed" },
+    { name: "Vanguard", category: "business", url: "https://www.vanguardngr.com/category/business/feed/" },
+    { name: "BBC Business", category: "business", url: BBC("news/business") },
+    { name: "The Guardian", category: "business", url: "https://www.theguardian.com/business/rss" },
+    { name: "BBC News", category: "technology", url: BBC("news/technology") },
+    { name: "BBC News", category: "health", url: BBC("news/health") },
+    { name: "BBC News", category: "entertainment", url: BBC("news/entertainment_and_arts") },
     { name: "BBC News", category: "africa", url: BBC("news/world/africa") },
+    { name: "BBC News", category: "world", url: BBC("news/world") },
+    { name: "Al Jazeera", category: "world", url: "https://www.aljazeera.com/xml/rss/all.xml" },
+    { name: "The Guardian", category: "world", url: "https://www.theguardian.com/world/rss" },
     { name: "Punch", category: "nigeria", url: "https://punchng.com/feed/" },
     { name: "Premium Times", category: "nigeria", url: "https://www.premiumtimesng.com/feed" },
     { name: "Vanguard", category: "nigeria", url: "https://www.vanguardngr.com/feed/" },
@@ -34,8 +49,8 @@ const TTL_MS = 10 * 60 * 1000;      // how long one read of the feeds is reused
 const RETRY_MS = 60 * 1000;         // when every feed failed, try again after this long
 const FETCH_TIMEOUT_MS = 8000;
 const MAX_FEED_BYTES = 2_000_000;
-const PER_FEED = 15;
-const MAX_ITEMS = 120;
+const PER_FEED = 12;
+const MAX_ITEMS = 260;
 
 const chr = n => { try { return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : ""; } catch (_) { return ""; } };
 const decode = s => String(s)
