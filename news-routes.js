@@ -6,18 +6,29 @@
 // To add or remove a source, edit the SOURCES list below. Needs Node 18 or newer (built-in fetch).
 import crypto from "crypto";
 
-const SOURCES = [
-  // The first source to list a story decides its category, so the narrow categories come before "nigeria".
-  { name: "Premium Times", category: "education", url: "https://www.premiumtimesng.com/category/education/feed" },
-  { name: "Punch", category: "education", url: "https://punchng.com/topics/education/feed/" },
-  { name: "BBC Sport", category: "sports", url: "https://feeds.bbci.co.uk/sport/football/rss.xml" },
-  { name: "Punch", category: "sports", url: "https://punchng.com/topics/sports/feed/" },
-  { name: "BBC News", category: "africa", url: "https://feeds.bbci.co.uk/news/world/africa/rss.xml" },
-  { name: "Punch", category: "nigeria", url: "https://punchng.com/feed/" },
-  { name: "Premium Times", category: "nigeria", url: "https://www.premiumtimesng.com/feed" },
-  { name: "Vanguard", category: "nigeria", url: "https://www.vanguardngr.com/feed/" },
-  { name: "Channels TV", category: "nigeria", url: "https://www.channelstv.com/feed/" }
-];
+// Sources per language. "en" is the full English list; the other languages use the publishers that write in them.
+// The first source to list a story decides its category, so the narrow categories come before "nigeria".
+const BBC = p => "https://feeds.bbci.co.uk/" + p + "/rss.xml";
+const SOURCES_BY_LANG = {
+  en: [
+    { name: "Premium Times", category: "education", url: "https://www.premiumtimesng.com/category/education/feed" },
+    { name: "Punch", category: "education", url: "https://punchng.com/topics/education/feed/" },
+    { name: "BBC Sport", category: "sports", url: BBC("sport/football") },
+    { name: "Punch", category: "sports", url: "https://punchng.com/topics/sports/feed/" },
+    { name: "BBC News", category: "africa", url: BBC("news/world/africa") },
+    { name: "Punch", category: "nigeria", url: "https://punchng.com/feed/" },
+    { name: "Premium Times", category: "nigeria", url: "https://www.premiumtimesng.com/feed" },
+    { name: "Vanguard", category: "nigeria", url: "https://www.vanguardngr.com/feed/" },
+    { name: "Channels TV", category: "nigeria", url: "https://www.channelstv.com/feed/" }
+  ],
+  ha:  [{ name: "BBC Hausa", category: "top", url: BBC("hausa") }, { name: "DW Hausa", category: "world", url: "https://rss.dw.com/xml/rss-ha-all" }],
+  pcm: [{ name: "BBC Pidgin", category: "top", url: BBC("pidgin") }],
+  yo:  [{ name: "BBC Yoruba", category: "top", url: BBC("yoruba") }],
+  ig:  [{ name: "BBC Igbo", category: "top", url: BBC("igbo") }],
+  fr:  [{ name: "BBC Afrique", category: "top", url: BBC("afrique") }, { name: "DW Français", category: "world", url: "https://rss.dw.com/xml/rss-fr-all" }],
+  ar:  [{ name: "BBC Arabic", category: "top", url: BBC("arabic") }, { name: "DW Arabic", category: "world", url: "https://rss.dw.com/xml/rss-ar-all" }],
+  sw:  [{ name: "BBC Swahili", category: "top", url: BBC("swahili") }, { name: "DW Swahili", category: "world", url: "https://rss.dw.com/xml/rss-sw-all" }]
+};
 
 const TTL_MS = 10 * 60 * 1000;      // how long one read of the feeds is reused
 const RETRY_MS = 60 * 1000;         // when every feed failed, try again after this long
@@ -90,11 +101,13 @@ async function fetchText(url) {
   } finally { clearTimeout(timer); }
 }
 
-export default function registerNews({ app, authenticatedUid, fetchFeed = fetchText, sources = SOURCES }) {
-  let cache = { at: 0, items: [] };
-  let inflight = null;
+export default function registerNews({ app, authenticatedUid, fetchFeed = fetchText, sources, sourcesByLang = SOURCES_BY_LANG }) {
+  if (sources) sourcesByLang = { en: sources };   // (used by the tests)
+  const caches = {}, inflights = {};
 
-  async function refresh() {
+  async function refresh(lang) {
+    let cache = caches[lang] || { at: 0, items: [] };
+    const sources = sourcesByLang[lang];
     const results = await Promise.allSettled(sources.map(async s => parseFeed(await fetchFeed(s.url), s)));
     const seen = new Set();
     const items = [];
@@ -105,18 +118,23 @@ export default function registerNews({ app, authenticatedUid, fetchFeed = fetchT
     items.sort((a, b) => b.publishedAt - a.publishedAt);
     if (items.length) cache = { at: Date.now(), items: items.slice(0, MAX_ITEMS) };
     else cache = { at: Date.now() - TTL_MS + RETRY_MS, items: cache.items };   // keep the old list and look again soon
+    caches[lang] = cache;
   }
 
   app.get("/api/news", async (req, res) => {
     try {
       await authenticatedUid(req);
+      const asked = String((req.query && req.query.lang) || "en").toLowerCase();
+      const lang = Object.prototype.hasOwnProperty.call(sourcesByLang, asked) ? asked : "en";   // only known languages
+      let cache = caches[lang] || { at: 0, items: [] };
       if (Date.now() - cache.at > TTL_MS) {
-        if (!inflight) inflight = refresh().finally(() => { inflight = null; });
-        await inflight;
+        if (!inflights[lang]) inflights[lang] = refresh(lang).finally(() => { inflights[lang] = null; });
+        await inflights[lang];
+        cache = caches[lang];
       }
       if (!cache.items.length) return res.status(503).json({ error: "News is unavailable right now. Please try again in a few minutes." });
       res.set("Cache-Control", "private, max-age=120");
-      return res.json({ ok: true, updatedAt: cache.at, items: cache.items });
+      return res.json({ ok: true, lang, updatedAt: cache.at, items: cache.items });
     } catch (e) {
       const status = e.status || (e.message === "Unauthorized" ? 401 : 500);
       if (status === 500) console.error("News route error:", e);
