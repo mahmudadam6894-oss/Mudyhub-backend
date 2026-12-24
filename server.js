@@ -23,6 +23,7 @@ import registerSupport from './support-routes.js';
 import registerAirtimeCash from './airtime-cash-routes.js';
 import registerDataAirtime from './data-airtime-routes.js';
 import registerCampus from './campus-routes.js';
+import registerFeatureGate from './feature-gate.js';
 
 dotenv.config();
 const app = express();
@@ -192,6 +193,9 @@ const PIN_MAX_FAILS = 5, PIN_LOCK_MS = 15 * 60 * 1000;
 const REQUIRE_PHONE_VERIFICATION = String(process.env.REQUIRE_PHONE_VERIFICATION || "").toLowerCase() === "true";
 // Same for email: optional until REQUIRE_EMAIL_VERIFICATION=true is set on Render.
 const REQUIRE_EMAIL_VERIFICATION = String(process.env.REQUIRE_EMAIL_VERIFICATION || "").toLowerCase() === "true";
+// Feature switches: must stay above every user route.
+registerFeatureGate({ app, db, requireAdmin, writeAudit, adminResponseError });
+
 app.post("/api/auth/complete-registration", async (req, res) => {
   let uid;
   try {
