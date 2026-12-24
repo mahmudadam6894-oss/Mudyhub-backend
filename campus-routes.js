@@ -286,7 +286,20 @@ app.post('/api/generate', async (req, res) => {
   if (imageBase64) { model = MODELS.vision; maxTokens = 2048; }
   else if (thinkMode) { model = MODELS.reasoning; maxTokens = 3072; }
 
+  if (mode === 'voice') systemPrompt += '\n\nYou are a live spoken tutor. Reply in under 80 words of plain text with no markdown or symbols. Teach one idea, then ask the student one short question.';
+
   try {
+    if (mode === 'ask') {
+      const profile = (await db.ref(`users/${uid}/campusVerification`).once('value')).val() || {};
+      const raw = await callGroq({
+        systemPrompt: `You are Ask Campus, the academic coordinator of MudyHub. Student department: ${String(profile.dept || 'unknown').slice(0, 80)}; level: ${String(profile.level || 'unknown').slice(0, 20)}. Reply with JSON only: {"answer":"short helpful reply","action":"study|project|siwes|guides|practice|none","topic":"short topic or empty","missing":"one question if information is missing, else empty"}. Never claim an action has been done. Never invent facts, results or experiences.`,
+        messages, model: MODELS.default, jsonMode: true, maxTokens: 700, temperature: 0.4
+      });
+      const out = JSON.parse(String(raw).replace(/```json|```/g, '').trim());
+      if (typeof out.answer !== 'string') throw new Error('Bad Ask Campus reply');
+      const actions = ['study', 'project', 'siwes', 'guides', 'practice'];
+      return res.json({ response: out.answer, action: actions.includes(out.action) ? out.action : 'none', topic: String(out.topic || '').slice(0, 100), missing: String(out.missing || '').slice(0, 200) });
+    }
     const responseText = await callGroq({ systemPrompt, messages, model, maxTokens });
     if (!responseText) {
       await refundUsage();
