@@ -245,6 +245,17 @@ app.post('/api/generate', async (req, res) => {
     return res.status(429).json({ response: "You're sending messages too fast. Wait a minute and try again." });
   }
 
+  const usageRef = db.ref(`aiUsage/${uid}/daily/${new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' })}`);
+  const dailyLimit = Number(process.env.AI_DAILY_LIMIT || 10);
+  try {
+    const usage = await usageRef.transaction(n => (Number(n || 0) >= dailyLimit ? undefined : Number(n || 0) + 1));
+    if (!usage.committed) return res.status(429).json({ response: "You have used today's Campus AI messages. Please come back tomorrow." });
+  } catch (error) {
+    console.error('AI usage check failed:', error);
+    return res.status(503).json({ response: 'Campus AI is temporarily unavailable.' });
+  }
+  const refundUsage = () => usageRef.transaction(n => Math.max(0, Number(n || 0) - 1)).catch(() => {});
+
   const selectedMode = (mode === "platform") ? "platform" : "campus";
   let systemPrompt = selectedMode === "platform" ? await platformPrompt() : SYSTEM_PROMPTS.campus;
 
@@ -278,6 +289,7 @@ app.post('/api/generate', async (req, res) => {
   try {
     const responseText = await callGroq({ systemPrompt, messages, model, maxTokens });
     if (!responseText) {
+      await refundUsage();
       return res.status(502).json({ response: "The AI model returned an empty response." });
     }
     res.json({
@@ -286,6 +298,7 @@ app.post('/api/generate', async (req, res) => {
       mode: thinkMode ? "think" : (imageBase64 ? "vision" : "text")
     });
   } catch (error) {
+    await refundUsage();
     console.error("Backend Error:", error);
     // The full error stays in the Render logs; users get a plain message
     const busy = /rate limit|429|tokens per minute/i.test(error.message || "");
@@ -404,7 +417,7 @@ CRITICAL WRITING RULES:
 2. Use SIMPLE, CLEAR sentences. Mix short and medium sentences. Start sentences with "I", "We", "My supervisor", "During my time", "I was shown", "I learned", "I observed".
 3. FORMATTING: Write plain paragraphs. Do NOT use bold, italics or asterisks anywhere. Use a dash (-) only for a genuine list. NEVER use hashtags (#) or code blocks. Do not repeat the chapter title.
 4. DO NOT HALLUCINATE COMPANY NAMES. You must ONLY use the exact organisation name provided in the context. Never invent names like "ABC Manufacturing" or "Delta Engineering".
-5. AUTOMATIC FILLING: If the student leaves a field empty, YOU MUST INVENT highly realistic, professional details relevant to their department (e.g., if Mechanical, mention lathe machines, micrometers, CNC; if Electrical, mention multimeters, wiring). The report must be 100% complete.
+5. NEVER INVENT: Use only facts the student supplied. Do not add names, dates, duties, equipment, skills, projects, challenges or organisation history. If a section has no facts, write "[Not provided by student]". This overrides any length or completeness instruction.
 6. Write in the PAST TENSE.
 7. DO NOT start with "Certainly" or "Here is". Start directly with the content.
 8. You must write detailed paragraphs to ensure the final document is between 20 to 25 pages when printed. Do not write excessively long chapters; follow the word count instructions exactly.
@@ -560,41 +573,9 @@ async function buildFactSheet(f) {
     `Training period: ${f.startDate} to ${f.endDate}` + (span ? ` (${span.weeks} weeks, about ${span.monthsApprox} month${span.monthsApprox > 1 ? 's' : ''}). Months covered: ${span.monthList.join(', ')}.` : '.')
   ].filter(Boolean);
   const allowedYears = new Set(span ? span.years : []);
-  let foundedYear = null, bibleText = '';
-  try {
-    const bibleRaw = await callGroq({
-      systemPrompt: 'You create a short consistent background fact file for a Nigerian student industrial training report. Reply with JSON only.',
-      messages: [{ role: 'user', content: `Host organisation: ${f.orgName} (${f.orgSector || 'sector not stated'}), ${f.orgAddress || 'Nigeria'}. Student department: ${f.dept}. Student role: ${f.jobRole || 'student trainee'}. Industry supervisor: ${f.supervisorName || 'not given'}.
-Invent realistic supporting details that fit a small-to-medium Nigerian organisation of this kind. Return JSON with keys:
-"founded" (a year between 1985 and 2020),
-"services" (array of 3-4 short service names),
-"staff" (array of 5 objects {"name","role"} — Nigerian names; if a supervisor was given, include them with their real role),
-"equipment" (array of 6-8 equipment/tools that really exist in this kind of workplace),
-"monthlyFocus" (array with one short sentence per training month in this list: ${span ? span.monthList.join(' | ') : 'month 1 | month 2 | month 3 | month 4'}),
-"projectIdea" (one realistic, modest project a student could take part in),
-"mission" (ONE professional sentence beginning "To provide ..." describing the workshop's services, materials, methods and safety attitude; if the student supplied a mission (${f.orgMission || 'none'}), use the student's wording instead),
-"vision" (ONE professional sentence beginning "To maintain ..." or "To become ..." about dependable services and developing practical skills; if the student supplied a vision (${f.orgVision || 'none'}), use the student's wording instead),
-"challenges" (array of exactly 4 objects {"title","problem","solution"}: each is a real technical challenge that a trainee meets in this kind of workshop, such as dimensional accuracy when turning, workpiece alignment and holding, thread-cutting accuracy, drilling and tapping accuracy, fabrication alignment, tool condition and surface finish, or safe handling of machines. "problem" is 2 sentences; "solution" is 2 sentences describing what the trainee did. Do not describe any accident or breakdown.)` }],
-      model: MODELS.default, jsonMode: true, maxTokens: 1600, temperature: 0.6
-    });
-    const bible = JSON.parse(String(bibleRaw).replace(/```json|```/g, '').trim());
-    if (Number.isInteger(bible.founded)) { foundedYear = bible.founded; allowedYears.add(foundedYear); }
-    const staff = Array.isArray(bible.staff) ? bible.staff.slice(0, 6).map(x => `${x.name} (${x.role})`).join('; ') : '';
-    bibleText = [
-      foundedYear ? `Organisation founded: ${foundedYear}` : '',
-      Array.isArray(bible.services) ? `Services: ${bible.services.slice(0, 5).join('; ')}` : '',
-      staff ? `Staff (use ONLY these names for colleagues): ${staff}` : '',
-      Array.isArray(bible.equipment) ? `Equipment/tools on site: ${bible.equipment.slice(0, 8).join('; ')}` : '',
-      Array.isArray(bible.monthlyFocus) ? `What the student did, month by month: ${bible.monthlyFocus.slice(0, 6).join(' | ')}` : '',
-      bible.mission ? `MISSION (use this exact wording in Chapter Two, section b): ${bible.mission}` : '',
-      bible.vision ? `VISION (use this exact wording in Chapter Two, section c): ${bible.vision}` : '',
-      Array.isArray(bible.challenges) && bible.challenges.length ? `TECHNICAL CHALLENGES AND SOLUTIONS (use these four in Chapter Four, in this order, and do not add others): ${bible.challenges.slice(0, 4).map((c, i) => `${i + 1}. ${c.title}: problem - ${c.problem} solution - ${c.solution}`).join(' | ')}` : '',
-      bible.projectIdea ? `Project (if the student gave none): ${bible.projectIdea}` : ''
-
-    ].filter(Boolean).join('\n');
-  } catch (e) { console.warn('[SIWES] Fact file step skipped:', e.message); }
+  const foundedYear = null, bibleText = '';
   const text = `
-FACT SHEET — every chapter must agree with this exactly. Student-supplied details always win; the invented background below is only for filling gaps.
+FACT SHEET — every chapter must agree with this exactly. Student-supplied details always win; use only these facts. If something is not supplied, leave it out.
 ${lines.join('\n')}
 ${bibleText}
 CONSISTENCY RULES:
@@ -658,7 +639,7 @@ function buildChapterPrompts(form) {
   // 🚨 SMART AUTO-FILL LOGIC
   const b = (val, emptyInstruction) => {
     if (val && val.trim() && val !== "Not provided" && val !== "undefined") return val;
-    return `[FIELD EMPTY - INVENT REALISTIC PROFESSIONAL DETAILS: ${emptyInstruction}]`;
+    return `[NOT PROVIDED - omit; do not invent]`;
   };
 
   return [
@@ -698,15 +679,15 @@ d. Organisational Chart
 e. Roles Performed by the Organisation
 
 Student context:
-- Organisation: ${b(f.orgName, "INVENT a realistic company name")}
-- Address: ${b(f.orgAddress, "INVENT a realistic Nigerian street address")}
-- Sector: ${b(f.orgSector, "INVENT a sector relevant to the department")}
-- History provided: ${b(f.orgHistory, "WRITE a realistic 1-paragraph history")}
-- Mission provided: ${b(f.orgMission, "WRITE a professional corporate mission")}
-- Vision provided: ${b(f.orgVision, "WRITE a professional corporate vision")}
-- Student's unit: ${b(f.orgUnit, "INVENT a relevant department")}
-- Student's role: ${b(f.jobRole, "INVENT a realistic intern job title")}
-- Supervisor: ${b(f.supervisorName, "INVENT a Nigerian name")} (${b(f.supervisorPosition, "INVENT a job title")})
+- Organisation: ${b(f.orgName, "NOT PROVIDED - omit; do not invent")}
+- Address: ${b(f.orgAddress, "NOT PROVIDED - omit; do not invent")}
+- Sector: ${b(f.orgSector, "NOT PROVIDED - omit; do not invent")}
+- History provided: ${b(f.orgHistory, "NOT PROVIDED - omit; do not invent")}
+- Mission provided: ${b(f.orgMission, "NOT PROVIDED - omit; do not invent")}
+- Vision provided: ${b(f.orgVision, "NOT PROVIDED - omit; do not invent")}
+- Student's unit: ${b(f.orgUnit, "NOT PROVIDED - omit; do not invent")}
+- Student's role: ${b(f.jobRole, "NOT PROVIDED - omit; do not invent")}
+- Supervisor: ${b(f.supervisorName, "NOT PROVIDED - omit; do not invent")} (${b(f.supervisorPosition, "NOT PROVIDED - omit; do not invent")})
 
 Write exactly 1,000 words for this chapter. Describe the organisational chart briefly.`
     },
@@ -721,15 +702,15 @@ a. Experience Acquired in the Organisation (Break this down month by month: Mont
 b. Summary of Work Undertaken in the Organisation
 
 Student context:
-- Job role: ${b(f.jobRole, "INVENT a relevant intern role")}
+- Job role: ${b(f.jobRole, "NOT PROVIDED - omit; do not invent")}
 - Work hours: ${b(f.workHours, "Assume 8:00 AM to 4:00 PM, Monday to Friday")}
-- Daily routine: ${b(f.dailyRoutine, "INVENT a realistic daily routine")}
-- Tools used: ${b(f.tools, `INVENT specific tools or software relevant to ${dept} (e.g., VS Code for CS, lathe machines for Mech)`)}
-- Trainings: ${b(f.trainings, "INVENT a realistic workplace training")}
-- Project title: ${b(f.projectTitle, "INVENT a realistic project title")}
-- Project description: ${b(f.projectDesc, "INVENT a detailed description")}
-- Project contribution: ${b(f.projectContribution, "INVENT what the student did")}
-- Project tools: ${b(f.projectTools, "INVENT tools used for the project")}
+- Daily routine: ${b(f.dailyRoutine, "NOT PROVIDED - omit; do not invent")}
+- Tools used: ${b(f.tools, "NOT PROVIDED - omit; do not invent")}
+- Trainings: ${b(f.trainings, "NOT PROVIDED - omit; do not invent")}
+- Project title: ${b(f.projectTitle, "NOT PROVIDED - omit; do not invent")}
+- Project description: ${b(f.projectDesc, "NOT PROVIDED - omit; do not invent")}
+- Project contribution: ${b(f.projectContribution, "NOT PROVIDED - omit; do not invent")}
+- Project tools: ${b(f.projectTools, "NOT PROVIDED - omit; do not invent")}
 - Month 1: ${b(f.month1, "Describe general orientation")}
 - Month 2: ${b(f.month2, "Describe assisting senior staff")}
 - Month 3: ${b(f.month3, "Describe working independently")}
@@ -749,12 +730,12 @@ b. Solutions to the Problems / Challenges Faced
 Write each challenge as its own paragraph beginning with its title, then its problem, then its solution. Use the TECHNICAL CHALLENGES in the fact sheet exactly; do not replace them.
 
 Student context:
-- Technical challenge 1: ${b(f.challenge1, "INVENT a realistic technical challenge")}
-- Solution 1: ${b(f.challenge1Solution, "INVENT a realistic solution")}
-- Technical challenge 2: ${b(f.challenge2, "INVENT a second technical challenge")}
-- Solution 2: ${b(f.challenge2Solution, "INVENT a realistic solution")}
-- Interpersonal challenges: ${b(f.challengeInterpersonal, "INVENT a teamwork issue")}
-- Infrastructure issues: ${b(f.challengeInfrastructure, "INVENT a Nigerian infrastructure issue")}
+- Technical challenge 1: ${b(f.challenge1, "NOT PROVIDED - omit; do not invent")}
+- Solution 1: ${b(f.challenge1Solution, "NOT PROVIDED - omit; do not invent")}
+- Technical challenge 2: ${b(f.challenge2, "NOT PROVIDED - omit; do not invent")}
+- Solution 2: ${b(f.challenge2Solution, "NOT PROVIDED - omit; do not invent")}
+- Interpersonal challenges: ${b(f.challengeInterpersonal, "NOT PROVIDED - omit; do not invent")}
+- Infrastructure issues: ${b(f.challengeInfrastructure, "NOT PROVIDED - omit; do not invent")}
 - Lessons learned: ${b(f.challengeLessons, "Summarize key lessons")}
 
 Write exactly 900 words. Make the challenges sound real and technical, and keep them consistent with the fact sheet.`
@@ -771,11 +752,11 @@ b. Conclusion
 c. Recommendation
 
 Student context:
-- Technical skills: ${b(f.technicalSkills, "INVENT technical skills acquired")}
-- Soft skills: ${b(f.softSkills, "INVENT soft skills acquired")}
+- Technical skills: ${b(f.technicalSkills, "NOT PROVIDED - omit; do not invent")}
+- Soft skills: ${b(f.softSkills, "NOT PROVIDED - omit; do not invent")}
 - Relevance to course: ${b(f.relevance, "Explain how SIWES relates to the course")}
-- Recommendations: ${b(f.recommendations, "INVENT 3 recommendations")}
-- Advice: ${b(f.advice, "INVENT advice for future students")}
+- Recommendations: ${b(f.recommendations, "NOT PROVIDED - omit; do not invent")}
+- Advice: ${b(f.advice, "NOT PROVIDED - omit; do not invent")}
 
 Write exactly 700 words. Ensure the conclusion sounds highly professional.`
     }
@@ -982,6 +963,40 @@ function docxPageBreak() {
 // /api/siwes
 // -----------------------------------------------------
                             
+// Guide purchase: price and balances are decided on the server, never by the browser.
+app.post('/api/guides/buy', async (req, res) => {
+  let uid;
+  try { uid = await authenticatedUid(req); } catch (_) { return res.status(401).json({ error: 'Please sign in.' }); }
+  try {
+    const id = String(req.body?.guideId || '');
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return res.status(400).json({ error: 'Invalid guide.' });
+    const guide = (await db.ref(`guides/${id}`).once('value')).val();
+    const price = Number(guide?.price);
+    if (!guide || !guide.authorId || !Number.isFinite(price) || price <= 0 || guide.authorId === uid) return res.status(400).json({ error: 'This guide cannot be bought.' });
+    let reason = 'Account not found.';
+    const result = await db.ref(`users/${uid}`).transaction(user => {
+      if (user === null) return user;
+      if (user.banned === true || user.status === 'banned' || user.walletFrozen === true) { reason = 'Your wallet is restricted.'; return; }
+      if (user.library?.[id]) { reason = 'You already own this guide.'; return; }
+      if (Number(user.walletBalance || 0) < price) { reason = 'Insufficient wallet balance.'; return; }
+      user.walletBalance = Number(user.walletBalance) - price;
+      user.library = { ...user.library, [id]: true };
+      return user;
+    });
+    if (!result.committed || !result.snapshot.exists()) return res.status(400).json({ error: reason });
+    const share = Math.round(price * 90) / 100, now = Date.now();
+    await db.ref(`walletLedger/${uid}/guide_${id}`).set({ type: 'guide_purchase', direction: 'debit', amount: price, reference: id, status: 'completed', createdAt: now });
+    const sale = db.ref(`walletLedger/${guide.authorId}/sale_${id}_${uid}`);
+    await sale.set({ type: 'guide_sale', direction: 'credit', amount: share, reference: id, status: 'pending', createdAt: now });
+    await db.ref(`users/${guide.authorId}/walletBalance`).transaction(b => Number(b || 0) + share);
+    await sale.update({ status: 'completed' });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Guide purchase failed:', error);
+    res.status(500).json({ error: 'Purchase could not be completed. Check your wallet and My Library before trying again.' });
+  }
+});
+
 app.post('/api/siwes', async (req, res) => {
   if (!process.env.GROQ_API_KEY) {
     return res.status(500).json({ error: "GROQ_API_KEY not set on server." });
@@ -996,7 +1011,7 @@ app.post('/api/siwes', async (req, res) => {
   if (!formData || typeof formData !== 'object') return res.status(400).json({ error: 'Missing report form data.' });
 
   // 🚨 MANDATORY FIELD VALIDATION (Prevents wasted AI calls and protects the user)
-  const requiredFields = ['fullName', 'matric', 'dept', 'institution', 'orgName', 'startDate', 'endDate'];
+  const requiredFields = ['fullName', 'matric', 'dept', 'institution', 'orgName', 'orgAddress', 'jobRole', 'supervisorName', 'dailyRoutine', 'trainings', 'technicalSkills', 'startDate', 'endDate'];
   for (const field of requiredFields) {
     if (!formData[field] || String(formData[field]).trim() === "") {
       return res.status(400).json({ error: `Missing required field: ${field}. Please go back and fill it in.` });
