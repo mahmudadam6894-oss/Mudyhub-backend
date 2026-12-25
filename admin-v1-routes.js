@@ -223,7 +223,8 @@ export default function registerAdminV1({
       banned:
         u.banned === true ||
         u.status === 'banned',
-      walletFrozen: u.walletFrozen === true
+      walletFrozen: u.walletFrozen === true,
+      walletBalance: Number(u.walletBalance || 0)
     }));
 
     return {
@@ -244,7 +245,7 @@ export default function registerAdminV1({
     const snap = await db
       .ref(`walletLedger/${uid}`)
       .orderByChild('createdAt')
-      .limitToLast(50)
+      .limitToLast(100)
       .once('value');
 
     const items = Object.entries(snap.val() || {})
@@ -257,9 +258,29 @@ export default function registerAdminV1({
         status: clean(x.status, 40),
         createdAt: Number(x.createdAt || 0)
       }))
-      .sort((a, b) => b.createdAt - a.createdAt);
+      ;
 
-    return { items };
+    // Top-ups, shop purchases and referral bonuses are not all written to the ledger.
+    const [topups, orders, referrals] = await Promise.all([
+      val(`walletTopups/${uid}`),
+      db.ref('orders').orderByChild('buyerId').equalTo(uid).once('value').then(s => s.val()),
+      val(`pendingReferrals/${uid}`)
+    ]);
+    const add = (id, type, direction, amount, description, status, createdAt) => items.push({
+      id, type, direction, amount: Number(amount || 0), description: clean(description, 200), status: clean(status, 40), createdAt: Number(createdAt || 0)
+    });
+    const inLedger = new Set(Object.values(snap.val() || {}).filter(x => x.type === 'topup').map(x => x.reference));
+    for (const [id, t] of Object.entries(topups || {})) {
+      if (t.status === 'completed' && !inLedger.has(id)) add(id, 'topup', 'credit', t.amount, 'Wallet top-up (Paystack)', t.status, t.verifiedAt || t.createdAt);
+    }
+    for (const [id, o] of Object.entries(orders || {})) add(id, 'purchase', 'debit', o.totalPaid, o.itemTitle || 'Shop purchase', o.status, o.createdAt);
+    for (const [id, r] of Object.entries(referrals || {})) {
+      if (r && r.claimed === true) add(id, 'referral', 'credit', r.bonus || 50, 'Referral reward', 'completed', r.claimedAt || r.createdAt);
+    }
+
+    items.sort((a, b) => b.createdAt - a.createdAt);
+
+    return { items: items.slice(0, 100) };
   });
 
   // ------------------------------------------------------------
