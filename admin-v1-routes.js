@@ -159,7 +159,20 @@ export default function registerAdminV1({
       }
     }
 
+    // Money users still hold in their wallets, counted in kobo to avoid rounding drift.
+    let kobo = 0;
+    let holders = 0;
+    for (const u of records) {
+      const amount = Math.round(Number(u.walletBalance || 0) * 100);
+      if (amount > 0) {
+        kobo += amount;
+        holders++;
+      }
+    }
+
     return {
+      totalBalance: kobo / 100,
+      balanceHolders: holders,
       totalUsers: records.length,
       activeUsers: active,
       restrictedUsers: restricted,
