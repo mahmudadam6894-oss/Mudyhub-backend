@@ -35,6 +35,16 @@ function isOn(s, key) {
 }
 
 export default function registerFeatureGate({ app, db, requireAdmin, writeAudit, adminResponseError }) {
+  // Records server failures. Only the route and status are kept, never request data.
+  app.use((req, res, next) => {
+    res.on('finish', () => {
+      if (res.statusCode >= 500 && res.statusCode !== 503) {
+        db.ref('errorLog').push({ path: req.path.slice(0, 120), status: res.statusCode, at: Date.now() }).catch(() => {});
+      }
+    });
+    next();
+  });
+
   app.use(async (req, res, next) => {
     if (req.method === 'OPTIONS') return next();
     const path = req.path.toLowerCase().replace(/\/+$/, '');

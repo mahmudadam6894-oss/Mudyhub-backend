@@ -5,7 +5,6 @@ import admin from 'firebase-admin';
 import dotenv from 'dotenv';
 import registerTrueConnection from './true-connection-routes.js';
 import registerAdminV1 from './admin-v1-routes.js';
-import registerAdminUserDelete from './admin-user-delete-routes.js';
 import registerPromote from './promote-routes.js';
 import registerTasks from './tasks-routes.js';
 import registerRewards from './rewards-routes.js';
@@ -783,7 +782,7 @@ app.get('/api/admin/rules-test/live-rules', async (req, res) => {
 registerTrueConnection({ app, admin, db, authenticatedUid, requireAdmin, writeAudit });
 // V1 admin extras: user lookup/verify, verification (KYC) review, content moderation, mark-withdrawal-paid.
 registerAdminV1({ app, admin, db, requireAdmin, writeAudit, adminResponseError });
-registerAdminUserDelete({ app, admin, db, requireAdmin, writeAudit, adminResponseError });
+
 registerPromote({ app, admin, db, authenticatedUid });
 registerTasks({ app, admin, db, authenticatedUid });
 registerRewards({ app, admin, db, authenticatedUid });
