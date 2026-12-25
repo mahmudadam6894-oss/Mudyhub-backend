@@ -146,11 +146,32 @@ export default function registerAdminV1({
 
   route('/api/admin/extra/activity', async req => {
     await requireAdmin(req, 'super');
-    const [users, presence] = await Promise.all([val('users').then(x => x || {}), val('presence').then(x => x || {})]);
+    const [users, presence] = await Promise.all([val('users'), val('presence')]);
+
+    // Sign-up and last-use times come from Firebase Auth, which records them for every account.
+    const accounts = [];
+    let token;
+    do {
+      const page = await admin.auth().listUsers(1000, token);
+      accounts.push(...page.users);
+      token = page.pageToken;
+    } while (token);
+
     const day = Date.now() - 864e5, week = Date.now() - 7 * 864e5;
-    const joined = since => Object.values(users).filter(u => Number(u.createdAt || u.created_at || 0) >= since).length;
-    const active = since => Object.values(presence).filter(p => Number(p.lastSeen || 0) >= since).length;
-    return { newDay: joined(day), newWeek: joined(week), activeDay: active(day), activeWeek: active(week) };
+    const people = accounts.map(a => {
+      const u = users?.[a.uid] || {};
+      const m = a.metadata;
+      return {
+        uid: a.uid,
+        name: clean(u.fullName || u.fullname || u.username || a.displayName || 'User', 100),
+        username: clean(u.username, 40),
+        email: clean(a.email || u.email, 120),
+        joined: Date.parse(m.creationTime) || 0,
+        seen: Math.max(Number(presence?.[a.uid]?.lastSeen || 0), Date.parse(m.lastRefreshTime) || 0, Date.parse(m.lastSignInTime) || 0)
+      };
+    });
+    const pick = (field, since) => people.filter(p => p[field] >= since).sort((a, b) => b[field] - a[field]);
+    return { activeDay: pick('seen', day), activeWeek: pick('seen', week), newDay: pick('joined', day), newWeek: pick('joined', week) };
   });
 
   route('/api/admin/extra/user', async (req, b) => {
