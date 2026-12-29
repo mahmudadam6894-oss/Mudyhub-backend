@@ -11,6 +11,11 @@ const clip = (v, n) => String(v ?? '').trim().slice(0, n);
 function previewOf(m) {
   if (m.deletedForAll) return '';
   if (m.type === 'poll') return '📊 ' + clip(m.poll && m.poll.q, 80);
+  if (m.mediaType === 'voice') return '🎤 Voice note';
+  if (m.mediaType === 'audio') return '🎵 Audio';
+  if (m.mediaType === 'doc') return '📎 ' + clip(m.fileName || 'Document', 60);
+  if (m.mediaType === 'video') return '🎥 ' + clip(m.text || 'Video', 80);
+  if (m.mediaType === 'img') return '📷 ' + clip(m.text || 'Photo', 80);
   if (m.voiceNote) return '🎤 Voice note';
   if (m.audioUrl) return '🎵 Audio';
   if (m.fileUrl) return '📎 ' + clip(m.fileName || 'Document', 60);
@@ -37,8 +42,8 @@ export function registerMessageNotify({ app, db, authenticatedUid }) {
 
       // Work out who should be told, and make sure the sender belongs to this chat.
       let recipients = [], kind = 'dm', title = '';
-      if (chatId.startsWith('group_')) {
-        const g = (await db.ref(`groups/${chatId}`).once('value')).val() || {};
+      const g = (await db.ref(`groups/${chatId}`).once('value')).val();
+      if (g) {
         const members = Object.keys(g.members || {});
         if (!members.includes(uid)) return res.status(403).json({ ok: false, error: 'Not a member.' });
         recipients = members.filter(x => x !== uid);

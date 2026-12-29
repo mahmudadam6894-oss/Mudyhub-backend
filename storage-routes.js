@@ -31,6 +31,7 @@ const RULES = {
     "tc-photo":            { prefix: "tc-photos",    types: ["image/jpeg", "image/png"],                    max: 600 * 1024 },
     "support-screenshot":  { prefix: "support",      types: ["image/jpeg", "image/png"],                    max: 5 * MB },
     "chat-image":          { prefix: "chat",         types: ["image/jpeg", "image/png"],                    max: 3 * MB },
+    "chat-media":          { prefix: "chat-media",   types: ["image/jpeg", "video/mp4", "video/webm", "video/quicktime", "audio/webm", "audio/mp4", "audio/ogg", "audio/mpeg", "application/octet-stream"], max: 10 * MB },
     "status-image":        { prefix: "status",       types: ["image/jpeg"],                                 max: 10 * MB, public: true },
     "status-video":        { prefix: "status",       types: ["video/mp4", "video/webm", "video/quicktime"], max: 10 * MB, public: true },
     "status-audio":        { prefix: "status",       types: ["audio/webm", "audio/mp4", "audio/ogg"],       max: 10 * MB, public: true },
@@ -45,6 +46,7 @@ const RULES = {
     "siwes-report":        { prefix: "siwes",        types: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"], max: 10 * MB }
 };
 const EXT = {
+    "audio/mpeg": "mp3", "application/octet-stream": "bin",
     "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "audio/webm": "webm", "audio/mp4": "m4a", "audio/ogg": "ogg"
@@ -207,6 +209,31 @@ export default function registerStorage({ app, admin, db, authenticatedUid, requ
             const ttl = rule.public ? PUBLIC_LINK_SECONDS : PRIVATE_LINK_SECONDS;
             const url = await presignRead(key, ttl);
             return res.json({ ok: true, url, expiresIn: ttl });
+        } catch (e) { return reply(res, e); }
+    });
+
+    // ---------- 4. chat attachments: only people in that chat can open them ----------
+    app.post("/api/files/chat-link", async (req, res) => {
+        try {
+            checkConfigured();
+            const uid = await authenticatedUid(req);
+            limit(`cl:${uid}`, 600, 60 * 1000);
+            const chatId = String((req.body || {}).chatId || "");
+            const messageId = String((req.body || {}).messageId || "");
+            if (!/^[A-Za-z0-9_-]{1,200}$/.test(chatId) || !/^[A-Za-z0-9_-]{1,100}$/.test(messageId)) throw fail(400, "Invalid file.");
+
+            const group = (await db.ref(`groups/${chatId}`).once("value")).val();
+            const parts = chatId.split("_");
+            const member = group ? !!(group.members && group.members[uid]) : parts.length === 2 && parts.includes(uid);
+            if (!member) throw fail(403, "You cannot open this file.");
+
+            const m = (await db.ref(`messages/${chatId}/${messageId}`).once("value")).val();
+            if (!m || m.deletedForAll || (m.deletedFor && m.deletedFor[uid])) throw fail(404, "This file is not available.");
+            const key = String(m.mediaKey || "");
+            // The file must have been uploaded by the person who sent the message.
+            if (!SAFE_KEY.test(key) || !key.startsWith("chat-media/") || ownerOf(key) !== m.senderId) throw fail(404, "This file is not available.");
+            if (!(await fileLooksValid(key, RULES["chat-media"]))) throw fail(404, "This file is not available.");
+            return res.json({ ok: true, url: await presignRead(key, PUBLIC_LINK_SECONDS), expiresIn: PUBLIC_LINK_SECONDS });
         } catch (e) { return reply(res, e); }
     });
 
