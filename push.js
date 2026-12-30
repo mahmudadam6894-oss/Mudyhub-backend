@@ -2,138 +2,101 @@
 // Never throws: a failed push must not break wallet credits or approvals.
 import admin from 'firebase-admin';
 
-const DEAD = ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'];
+const DEAD = ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token', 'messaging/invalid-argument'];
+const recent = new Map();   // uid|title|body -> time, so the same alert is never pushed twice in a row
 
-// Collect every phone/browser this user turned notifications on for.
-async function tokensFor(uid) {
-  const db = admin.database();
-  const [single, many] = await Promise.all([
+function seenRecently(key) {
+  const now = Date.now();
+  for (const [k, t] of recent) if (now - t > 15000) recent.delete(k);
+  if (recent.has(key)) return true;
+  recent.set(key, now);
+  return false;
+}
+
+// Every device the user turned notifications on for (users/{uid}/fcmTokens) plus the older single token.
+async function tokensFor(db, uid) {
+  const [one, many] = await Promise.all([
     db.ref(`users/${uid}/fcmToken`).get(),
     db.ref(`users/${uid}/fcmTokens`).get()
   ]);
-  const list = new Map(); // token -> where it is stored
-  const one = single.exists() ? single.val() : null;
-  if (typeof one === 'string' && one) list.set(one, `users/${uid}/fcmToken`);
-  if (many.exists()) {
-    const all = many.val() || {};
-    for (const key of Object.keys(all)) {
-      const t = all[key] && all[key].t;
-      if (typeof t === 'string' && t && !list.has(t)) list.set(t, `users/${uid}/fcmTokens/${key}`);
-    }
-  }
-  return [...list.entries()].slice(0, 10);
+  const map = new Map();   // token -> key under fcmTokens (or null for the legacy field)
+  const legacy = one.val();
+  if (typeof legacy === 'string' && legacy) map.set(legacy, null);
+  const all = many.val() || {};
+  for (const [key, v] of Object.entries(all)) if (v && typeof v.t === 'string' && v.t) map.set(v.t, key);
+  return map;
 }
 
-export async function sendPush(uid, title, body, url = '/notifications.html') {
+export async function sendPush(uid, title, body, url = '/') {
   try {
     if (!uid || !admin.apps.length) return;
-    const tokens = await tokensFor(uid);
-    if (!tokens.length) return;
-    const link = String(url || '/notifications.html');
-
-    await Promise.all(tokens.map(async ([token, where]) => {
-      try {
-        await admin.messaging().send({
-          token,
-          notification: { title: String(title || 'MudyHub').slice(0, 100), body: String(body || '').slice(0, 300) },
-          data: { url: link },
-          webpush: {
-            // High urgency lets the phone deliver it right away, even when it is idle.
-            headers: { Urgency: 'high', TTL: '86400' },
-            notification: { icon: '/icons/icon-192.png', badge: '/icons/favicon-48.png' }
-            // No fcmOptions.link here: the service worker opens data.url itself.
-          }
-        });
-      } catch (e) {
-        if (DEAD.includes(e?.code)) {
-          await admin.database().ref(where).remove().catch(() => {});
-        } else {
-          console.error('[PUSH]', e?.code || e?.message);
-        }
-      }
+    title = String(title || 'MudyHub'); body = String(body || '');
+    if (!body && !title) return;
+    if (seenRecently(`${uid}|${title}|${body}`)) return;
+    const db = admin.database();
+    const tokens = await tokensFor(db, uid);
+    if (!tokens.size) return;
+    const list = [...tokens.keys()];
+    const res = await admin.messaging().sendEachForMulticast({
+      tokens: list,
+      notification: { title: title.slice(0, 100), body: body.slice(0, 300) },
+      data: { url: String(url) },
+      webpush: { fcmOptions: { link: String(url).startsWith('/') ? url : '/' }, notification: { icon: '/icons/icon-192.png' } }
+    });
+    // Remove only the devices Firebase says no longer exist.
+    await Promise.all(res.responses.map(async (r, i) => {
+      if (r.success || !DEAD.includes(r.error?.code)) { if (!r.success) console.error('[PUSH]', r.error?.code); return; }
+      const key = tokens.get(list[i]);
+      if (key) await db.ref(`users/${uid}/fcmTokens/${key}`).remove().catch(() => {});
+      else await db.ref(`users/${uid}/fcmToken`).remove().catch(() => {});
     }));
   } catch (e) {
     console.error('[PUSH]', e?.code || e?.message);
   }
 }
 
-// ---------------------------------------------------------------------------
-// AUTO PUSH: every notification the backend writes to notifications/{uid}
-// also becomes a phone push. Call enableAutoPush(db) once in server.js.
-// ---------------------------------------------------------------------------
-const SKIP_TYPES = new Set(['message', 'airtime_to_cash']); // these already send their own push
-const recent = new Map();
+const TITLES = {
+  withdrawal_approved: 'Withdrawal approved', withdrawal_review: 'Withdrawal under review', task_rejected: 'Task not approved',
+  task_approved: 'Task approved', topup: 'Wallet funded', account_status: 'Account update', message: 'New message'
+};
 
-function pageFor(type = '') {
-  if (/^(topup|payout|withdrawal|wallet|airtime|data)/.test(type)) return '/wallet.html';
-  if (/^(task|campaign|job)/.test(type)) return '/earning-hub.html';
-  if (/^true_connection/.test(type)) return '/connect.html';
-  if (/^(review|rating)/.test(type)) return '/notifications.html';
-  return '/notifications.html';
-}
-function titleFor(type = '') {
-  if (type === 'topup') return 'Wallet credited';
-  if (type === 'payout') return 'Reward credited';
-  if (type === 'wallet_adjustment') return 'Wallet updated';
-  if (type === 'withdrawal_approved') return 'Withdrawal approved';
-  if (type === 'withdrawal_rejected') return 'Withdrawal rejected';
-  if (type === 'withdrawal_review') return 'Withdrawal under review';
-  if (type === 'withdrawal_requested') return 'Withdrawal requested';
-  if (type === 'withdrawal_paid') return 'Withdrawal paid';
-  if (type === 'task_rejected') return 'Task not approved';
-  if (type === 'campaign_approved') return 'Campaign approved';
-  if (type === 'campaign_rejected') return 'Campaign rejected';
-  if (type === 'account_status') return 'Account update';
-  if (type === 'payout_account') return 'Payout account changed';
-  if (type.startsWith('true_connection')) return 'True Connection';
-  return 'MudyHub';
-}
-
-function autoPush(uid, value) {
-  try {
-    const type = String(value.type || '');
-    if (SKIP_TYPES.has(type)) return;
-    const message = String(value.message || '').trim();
-    if (!message) return;
-    const key = `${uid}|${message}`;
-    const last = recent.get(key);
-    if (last && Date.now() - last < 15000) return; // never send the same text twice in a row
-    recent.set(key, Date.now());
-    if (recent.size > 500) for (const [k, t] of recent) if (Date.now() - t > 60000) recent.delete(k);
-
-    // Only relative links inside MudyHub are allowed.
-    let link = typeof value.link === 'string' && /^[A-Za-z0-9_.\/?=&%-]+$/.test(value.link) && !value.link.startsWith('//')
-      ? (value.link.startsWith('/') ? value.link : '/' + value.link)
-      : pageFor(type);
-    sendPush(uid, value.title || titleFor(type), message, link);
-  } catch (e) {
-    console.error('[AUTO-PUSH]', e?.message);
-  }
-}
-
-export function enableAutoPush(db) {
-  if (!db || db.__autoPush) return db;
-  const originalRef = db.ref.bind(db);
-  db.ref = function (path) {
-    const r = originalRef(path);
-    const m = typeof path === 'string' && path.match(/^notifications\/([A-Za-z0-9_-]{6,})(?:\/[^/]+)?$/);
-    if (!m || m[1] === 'admin') return r;
-    const uid = m[1];
-    for (const method of ['push', 'set']) {
-      const orig = r[method].bind(r);
-      r[method] = function (...args) {
-        const out = orig(...args);
-        const value = args[0];
-        if (value && typeof value === 'object' && value.read !== true) {
-          Promise.resolve(out).then(() => autoPush(uid, value), () => {});
-        }
-        return out;
+// One hook for ALL notifications. Anywhere the backend saves an in-app notification
+// (db.ref(`notifications/${uid}`).push(...) or .set(...)), this also sends a push to the user's phone.
+// Call once, right after `const db = admin.database();` in server.js.
+export function installNotificationPush(db, send = sendPush) {
+  const orig = db.ref.bind(db);
+  const fire = (uid, v) => {
+    if (!v || typeof v !== 'object' || v.read === true) return;
+    const body = v.message || v.body || '';
+    const title = v.title || TITLES[v.type] || 'MudyHub';
+    if (!body && !v.title) return;
+    const link = typeof v.link === 'string' && v.link && !/^[a-z]+:/i.test(v.link) ? '/' + v.link.replace(/^\/+/, '') : '/notifications.html';
+    send(uid, title, body, link);
+  };
+  // keyed = the ref points at one notification (notifications/uid/key); otherwise at a user's whole list.
+  const wrap = (ref, uid, keyed) => {
+    const oPush = ref.push.bind(ref), oSet = ref.set.bind(ref);
+    if (!keyed) {
+      ref.push = (value, cb) => {
+        const t = oPush(value, cb);
+        if (value === undefined) wrap(t, uid, true);   // push() with no value: the write happens later through .set
+        else Promise.resolve(t).then(() => fire(uid, value), () => {});
+        return t;
+      };
+    } else {
+      ref.set = (value, cb) => {
+        const p = oSet(value, cb);
+        Promise.resolve(p).then(() => fire(uid, value), () => {});
+        return p;
       };
     }
-    return r;
+    return ref;
   };
-  db.__autoPush = true;
+  db.ref = (path, ...rest) => {
+    const ref = orig(path, ...rest);
+    const m = typeof path === 'string' ? path.match(/^notifications\/([^/]+)(\/[^/]+)?$/) : null;
+    return m ? wrap(ref, m[1], !!m[2]) : ref;
+  };
   return db;
 }
-
 export default sendPush;

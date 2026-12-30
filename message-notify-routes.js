@@ -10,6 +10,8 @@ const clip = (v, n) => String(v ?? '').trim().slice(0, n);
 
 function previewOf(m) {
   if (m.deletedForAll) return '';
+  if (m.type === 'announcement') return '📢 ' + clip(m.text, 110);
+  if (m.type === 'event') return '📅 ' + clip(m.text, 110);
   if (m.type === 'poll') return '📊 ' + clip(m.poll && m.poll.q, 80);
   if (m.mediaType === 'voice') return '🎤 Voice note';
   if (m.mediaType === 'audio') return '🎵 Audio';
@@ -26,6 +28,34 @@ function previewOf(m) {
 
 export function registerMessageNotify({ app, db, authenticatedUid }) {
   if (!app || !db || typeof authenticatedUid !== 'function') throw new Error('Message notify dependencies missing.');
+
+  // Tells group admins about a join request or a report. Both must really exist.
+  app.post('/api/notify/group-admins', async (req, res) => {
+    try {
+      const uid = await authenticatedUid(req);
+      const chatId = clip(req.body?.chatId, 200), id = clip(req.body?.id, 100), kind = req.body?.kind === 'report' ? 'report' : 'request';
+      if (!/^[A-Za-z0-9_\-]+$/.test(chatId) || (kind === 'report' && !/^[A-Za-z0-9_\-]+$/.test(id))) return res.status(400).json({ ok: false, error: 'Invalid request.' });
+      const g = (await db.ref(`groups/${chatId}`).once('value')).val();
+      const item = (await db.ref(kind === 'report' ? `chatReports/${chatId}/${id}` : `groups/${chatId}/joinRequests/${uid}`).once('value')).val();
+      if (!g || !item || (kind === 'report' && item.by !== uid)) return res.status(403).json({ ok: false, error: 'Nothing to report.' });
+      const admins = Object.keys(g.members || {}).filter(u => u !== uid && (u === g.creatorId || g.admins?.[u] === true));
+      const title = clip(g.name || 'Group', 60);
+      const text = kind === 'report' ? 'A message was reported. Open group info to review it.' : `${clip(item.name || 'Someone', 50)} asked to join.`;
+      const link = `chat.html?chatId=${encodeURIComponent(chatId)}&uid=group`;
+      await Promise.all(admins.map(async a => {
+        const nref = db.ref(`notifications/${a}/grp_${kind}_${chatId}_${uid}`);
+        const prior = (await nref.once('value')).val();
+        if (prior && now() - prior.createdAt < 10 * 60 * 1000) return; // no flooding
+        await nref.set({ type: 'message', title, message: text, link, chatId, senderId: uid, read: false, createdAt: now() });
+        sendPush(a, title, text, '/' + link);
+      }));
+      return res.json({ ok: true });
+    } catch (e) {
+      const status = e?.message === 'Unauthorized' ? 401 : 500;
+      if (status === 500) console.error('[ADMIN-NOTIFY]', e?.message || e);
+      return res.status(status).json({ ok: false, error: 'Could not send notification.' });
+    }
+  });
 
   app.post('/api/notify/message', async (req, res) => {
     try {
@@ -71,6 +101,12 @@ export function registerMessageNotify({ app, db, authenticatedUid }) {
           if (kind !== 'group') {
             const blocked = (await db.ref(`blocks/${r}/${uid}`).once('value')).val() === true;
             if (blocked) return;
+          }
+          // Mute: announcements, events and mentions still get through unless muted completely.
+          const pref = (await db.ref(`userChats/${r}/${chatId}`).once('value')).val() || {};
+          if (pref.muted && (!pref.mutedUntil || pref.mutedUntil > now())) {
+            const important = m.type === 'announcement' || m.type === 'event' || m.mentionAll || !!(m.mentions && m.mentions[r]);
+            if (!important || pref.muteAll) return;
           }
           const key = `msg_${chatId}`;
           const heading = kind === 'tc' ? 'Private message' : kind === 'group' ? title : senderName;
