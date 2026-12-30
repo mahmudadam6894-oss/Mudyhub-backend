@@ -1,3 +1,4 @@
+import { installNotificationPush } from './push.js';
 import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
@@ -125,7 +126,7 @@ try {
 }
 const db = admin.database();
 
-
+installNotificationPush(db);
 // =====================================================================
 // MINI-BANK ROUTES (SECURE MONEY HANDLING)
 // =====================================================================
