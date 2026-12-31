@@ -225,10 +225,19 @@ function trimHistory(history) {
   return kept;
 }
 
+// Same rule as the app: only students an admin approved may use Campus services.
+async function isVerifiedStudent(uid) {
+  const status = (await db.ref(`users/${uid}/campusVerification/status`).once('value')).val();
+  return status === 'approved' || status === 'verified';
+}
+const VERIFY_MESSAGE = 'Campus is for verified students. Complete your Campus verification first.';
+
 app.post('/api/generate', async (req, res) => {
   let uid;
   try { uid = await authenticatedUid(req); const userSnap = await db.ref(`users/${uid}`).once('value'); const u = userSnap.val(); if (!u || u.banned === true || u.status === 'banned') return res.status(403).json({ response: 'Your account is not permitted to use this service.' }); }
   catch (_) { return res.status(401).json({ response: 'Please sign in to use Mudy AI.' }); }
+  try { if (req.body?.mode !== 'platform' && !(await isVerifiedStudent(uid))) return res.status(403).json({ response: VERIFY_MESSAGE }); }
+  catch (_) { return res.status(503).json({ response: 'We could not check your verification. Try again.' }); }
   if (!process.env.GROQ_API_KEY) {
     return res.status(500).json({ response: "Server misconfiguration: GROQ_API_KEY is not set." });
   }
@@ -245,11 +254,13 @@ app.post('/api/generate', async (req, res) => {
     return res.status(429).json({ response: "You're sending messages too fast. Wait a minute and try again." });
   }
 
-  const usageRef = db.ref(`aiUsage/${uid}/daily/${new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' })}`);
-  const dailyLimit = Number(process.env.AI_DAILY_LIMIT || 10);
+  // The MudyHub platform assistant has its own allowance, separate from Campus study messages.
+  const isPlatform = mode === 'platform';
+  const usageRef = db.ref(`aiUsage/${uid}/${isPlatform ? 'platform' : 'daily'}/${new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' })}`);
+  const dailyLimit = Number((isPlatform ? process.env.PLATFORM_AI_DAILY_LIMIT : process.env.AI_DAILY_LIMIT) || (isPlatform ? 20 : 10));
   try {
     const usage = await usageRef.transaction(n => (Number(n || 0) >= dailyLimit ? undefined : Number(n || 0) + 1));
-    if (!usage.committed) return res.status(429).json({ response: "You have used today's Campus AI messages. Please come back tomorrow." });
+    if (!usage.committed) return res.status(429).json({ response: "You have used today's AI messages. Please come back tomorrow." });
   } catch (error) {
     console.error('AI usage check failed:', error);
     return res.status(503).json({ response: 'Campus AI is temporarily unavailable.' });
@@ -346,7 +357,7 @@ function isValidQuizPayload(data) {
 }
 
 app.get('/api/quiz', async (req, res) => {
-  try { const uid = await authenticatedUid(req); const userSnap = await db.ref(`users/${uid}`).once('value'); const u = userSnap.val(); if (!u || u.banned === true || u.status === 'banned') return res.status(403).json({ error: 'Your account is not permitted to use this service.' }); }
+  try { const uid = await authenticatedUid(req); if (!(await isVerifiedStudent(uid))) return res.status(403).json({ error: VERIFY_MESSAGE }); const userSnap = await db.ref(`users/${uid}`).once('value'); const u = userSnap.val(); if (!u || u.banned === true || u.status === 'banned') return res.status(403).json({ error: 'Your account is not permitted to use this service.' }); }
   catch (_) { return res.status(401).json({ error: 'Please sign in to load the quiz.' }); }
   if (!process.env.GROQ_API_KEY) return res.status(500).json({ error: "GROQ_API_KEY not set." });
   try {
@@ -1018,6 +1029,8 @@ app.post('/api/siwes', async (req, res) => {
   let uid;
   try { uid = await authenticatedUid(req); }
   catch (_) { return res.status(401).json({ error: 'Please sign in before generating a SIWES report.' }); }
+  try { if (!(await isVerifiedStudent(uid))) return res.status(403).json({ error: VERIFY_MESSAGE }); }
+  catch (_) { return res.status(503).json({ error: 'We could not check your verification. Try again.' }); }
   const { uid: suppliedUid, formData: rawFormData, images, photos: rawPhotos } = req.body || {};
   const formData = (rawFormData && typeof rawFormData === 'object') ? normalizeForm(rawFormData) : rawFormData;
   if (suppliedUid && suppliedUid !== uid) return res.status(403).json({ error: 'The submitted account does not match your signed-in account.' });
