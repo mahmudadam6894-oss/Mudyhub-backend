@@ -232,6 +232,27 @@ async function isVerifiedStudent(uid) {
 }
 const VERIFY_MESSAGE = 'Campus is for verified students. Complete your Campus verification first.';
 
+// Gemini powers the live tutor. Only the spoken conversation is sent: no profile or identity data.
+const GEMINI_TUTOR = 'You are a live spoken study tutor for Nigerian students. Reply in under 80 words of plain text with no markdown or symbols. Teach one idea, then ask one short question. Do not ask for personal details. Never invent facts.';
+async function callGemini(messages) {
+  const contents = messages
+    .filter(m => m.role !== 'system' && typeof m.content === 'string' && m.content.trim())
+    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
+  while (contents[0]?.role === 'model') contents.shift();
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+    body: JSON.stringify({ system_instruction: { parts: [{ text: GEMINI_TUTOR }] }, contents, generationConfig: { maxOutputTokens: 800 } }),
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error(`Gemini ${response.status}`);
+  const data = await response.json();
+  const text = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('').trim();
+  if (!text) throw new Error('Gemini returned no text');
+  return text;
+}
+
 app.post('/api/generate', async (req, res) => {
   let uid;
   try { uid = await authenticatedUid(req); const userSnap = await db.ref(`users/${uid}`).once('value'); const u = userSnap.val(); if (!u || u.banned === true || u.status === 'banned') return res.status(403).json({ response: 'Your account is not permitted to use this service.' }); }
@@ -310,6 +331,13 @@ app.post('/api/generate', async (req, res) => {
       if (typeof out.answer !== 'string') throw new Error('Bad Ask Campus reply');
       const actions = ['study', 'project', 'siwes', 'guides', 'practice'];
       return res.json({ response: out.answer, action: actions.includes(out.action) ? out.action : 'none', topic: String(out.topic || '').slice(0, 100), missing: String(out.missing || '').slice(0, 200) });
+    }
+    if (mode === 'voice' && process.env.GEMINI_API_KEY && process.env.GEMINI_ENABLED !== 'false') {
+      try {
+        return res.json({ response: await callGemini(messages), provider: 'gemini' });
+      } catch (error) {
+        console.error('Gemini tutor failed, using Groq:', error.message);
+      }
     }
     const responseText = await callGroq({ systemPrompt, messages, model, maxTokens });
     if (!responseText) {
