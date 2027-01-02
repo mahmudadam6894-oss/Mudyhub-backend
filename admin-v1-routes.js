@@ -1360,6 +1360,90 @@ export default function registerAdminV1({
   });
 
   // ------------------------------------------------------------
+  // CAMPUS VERIFICATION — APPROVE OR REJECT
+  // ------------------------------------------------------------
+
+  // Campus verification review (Approve / Reject from the admin panel).
+  route('/api/admin/campus/review', async (req, b) => {
+    const actor = await requireAdmin(req, 'campus');
+
+    const uid = safeId(b.uid, 'student');
+    const decision = b.decision;
+
+    if (!['approve', 'reject'].includes(decision)) {
+      throw new Error('Invalid decision.');
+    }
+
+    const reason = clean(b.reason, 500);
+
+    if (decision === 'reject' && reason.length < 5) {
+      throw new Error(
+        'A rejection reason is required (the student sees it).'
+      );
+    }
+
+    const vRef = db.ref(`campusVerifications/${uid}`);
+    const v = await val(`campusVerifications/${uid}`);
+
+    if (!v) {
+      throw new Error('Verification not found.');
+    }
+
+    // Claim it first so two admins cannot review the same application.
+    const claim = await vRef
+      .child('status')
+      .transaction(cur => (cur === 'pending' ? 'reviewing' : undefined));
+
+    if (!claim.committed) {
+      throw new Error('This verification was already reviewed.');
+    }
+
+    const now = Date.now();
+    const status = decision === 'approve' ? 'approved' : 'rejected';
+
+    try {
+      const patch = {
+        status,
+        reviewedAt: now,
+        reviewedBy: actor.uid,
+        rejectionReason: decision === 'reject' ? reason : null
+      };
+
+      await vRef.update(patch);
+      // The student's own page reads this copy.
+      await db.ref(`users/${uid}/campusVerification`).update(patch);
+
+      await db.ref(`notifications/${uid}`).push({
+        type: 'verification',
+        title: decision === 'approve' ? 'Campus verified' : 'Campus verification declined',
+        message:
+          decision === 'approve'
+            ? 'Your campus verification was approved. Campus Hub is now open.'
+            : `Your campus verification was declined. ${reason}`.slice(0, 300),
+        link: '/campus.html',
+        createdAt: now,
+        read: false
+      });
+
+      await writeAudit(
+        actor,
+        decision === 'approve' ? 'approve_campus' : 'reject_campus',
+        'campus',
+        uid,
+        reason,
+        { status: 'pending' },
+        { status, uid }
+      );
+
+      return { status };
+    } catch (e) {
+      // Put it back so it can be reviewed again.
+      await vRef.child('status').set('pending').catch(() => {});
+      throw e;
+    }
+  });
+
+  // ------------------------------------------------------------
   // REVIEW KYC APPLICATION
   // Rejection refunds are protected against duplicate credit.
   // ------------------------------------------------------------
