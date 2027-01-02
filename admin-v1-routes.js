@@ -1285,81 +1285,6 @@ export default function registerAdminV1({
   });
 
   // ------------------------------------------------------------
-  // KYC APPLICATION LIST
-  // IMPORTANT: Never return NIN in the list response.
-  // ------------------------------------------------------------
-
-  route('/api/admin/kyc/list', async req => {
-    await requireAdmin(req, 'verification');
-
-    const s = await db
-      .ref('super_admin_kyc')
-      .orderByChild('status')
-      .equalTo('pending')
-      .limitToFirst(60)
-      .once('value');
-
-    const items = Object.entries(s.val() || {})
-      .map(([id, k]) => ({
-        id,
-        uid: k.uid,
-        fullName: clean(k.fullName, 100),
-        phone: clean(k.phone, 30),
-        feePaid: Number(k.feePaid || 0),
-        submittedAt: k.submittedAt || 0,
-        hasId: !!k.idImage,
-        hasSelfie: !!k.selfieImage
-      }))
-      .sort((a, b) => a.submittedAt - b.submittedAt);
-
-    return { items };
-  });
-
-  // ------------------------------------------------------------
-  // GET ONE KYC APPLICATION
-  // Restricted individual review endpoint.
-  // Access is recorded in the audit log.
-  // ------------------------------------------------------------
-
-  route('/api/admin/kyc/get', async (req, b) => {
-    const actor = await requireAdmin(req, 'verification');
-
-    const id = safeId(b.id, 'application ID');
-    const k = await val(`super_admin_kyc/${id}`);
-
-    if (!k) {
-      throw new Error('Application not found.');
-    }
-
-    await writeAudit(
-      actor,
-      'view_kyc_application',
-      'kyc',
-      id,
-      'Restricted identity application accessed for manual review.',
-      null,
-      { viewed: true }
-    );
-
-    return {
-      item: {
-        id,
-        uid: k.uid,
-        fullName: k.fullName || '',
-        phone: k.phone || '',
-        address: k.address || '',
-        nin: k.nin || '',
-        feePaid: Number(k.feePaid || 0),
-        status: k.status,
-        submittedAt: k.submittedAt,
-        idImage: k.idImage || '',
-        selfieImage: k.selfieImage || '',
-        guarantor: k.guarantor || null
-      }
-    };
-  });
-
-  // ------------------------------------------------------------
   // CAMPUS VERIFICATION — APPROVE OR REJECT
   // ------------------------------------------------------------
 
@@ -1439,169 +1364,6 @@ export default function registerAdminV1({
     } catch (e) {
       // Put it back so it can be reviewed again.
       await vRef.child('status').set('pending').catch(() => {});
-      throw e;
-    }
-  });
-
-  // ------------------------------------------------------------
-  // REVIEW KYC APPLICATION
-  // Rejection refunds are protected against duplicate credit.
-  // ------------------------------------------------------------
-
-  route('/api/admin/kyc/review', async (req, b) => {
-    const actor = await requireAdmin(req, 'verification');
-
-    const id = safeId(b.id, 'application ID');
-    const decision = b.decision;
-
-    if (!['approve', 'reject'].includes(decision)) {
-      throw new Error('Invalid decision.');
-    }
-
-    const reason = clean(b.reason, 500);
-
-    if (decision === 'reject' && reason.length < 5) {
-      throw new Error(
-        'A rejection reason is required (it is shown to the user).'
-      );
-    }
-
-    const kycRef = db.ref(`super_admin_kyc/${id}`);
-    const k = await val(`super_admin_kyc/${id}`);
-
-    if (!k) {
-      throw new Error('Application not found.');
-    }
-
-    const uid = String(k.uid || '');
-
-    if (!uid) {
-      throw new Error('Application has no user.');
-    }
-
-    const claim = await kycRef
-      .child('status')
-      .transaction(cur =>
-        cur === 'pending' ? 'reviewing' : undefined
-      );
-
-    if (!claim.committed) {
-      throw new Error(
-        'This application was already reviewed.'
-      );
-    }
-
-    const now = Date.now();
-
-    try {
-      if (decision === 'approve') {
-        await db.ref(`users/${uid}`).update({
-          verified: true,
-          kycStatus: 'approved',
-          sellerVerified: true,
-          verifiedAt: now,
-          verifiedBy: actor.uid
-        });
-
-        await kycRef.update({
-          status: 'approved',
-          reviewedAt: now,
-          reviewedBy: actor.uid
-        });
-
-        await db.ref(`notifications/${uid}`).push({
-          type: 'verification',
-          message: 'Your MudyHub verification was approved.',
-          createdAt: now,
-          read: false
-        });
-
-        await writeAudit(
-          actor,
-          'approve_verification',
-          'kyc',
-          id,
-          reason,
-          { status: 'pending' },
-          { status: 'approved', uid }
-        );
-
-        return { status: 'approved' };
-      }
-
-      const fee = Math.max(
-        0,
-        Number(k.feePaid || 0)
-      );
-
-      let refunded = 0;
-
-      if (fee > 0) {
-        await creditOnce(
-          uid,
-          `kyc_${id}`,
-          fee
-        );
-
-        refunded = fee;
-
-        await db
-          .ref(`walletLedger/${uid}/kyc_refund_${id}`)
-          .set({
-            type: 'verification_refund',
-            direction: 'credit',
-            amount: fee,
-            reference: id,
-            description:
-              'Refund for rejected verification',
-            status: 'completed',
-            createdAt: now,
-            adminUid: actor.uid
-          });
-      }
-
-      await db.ref(`users/${uid}`).update({
-        kycStatus: 'rejected'
-      });
-
-      await kycRef.update({
-        status: 'rejected',
-        rejectionReason: reason,
-        reviewedAt: now,
-        reviewedBy: actor.uid,
-        refundedAmount: refunded
-      });
-
-      await db.ref(`notifications/${uid}`).push({
-        type: 'verification',
-        message:
-          `Your verification was rejected. Reason: ${reason}.${refunded ? ' The fee was refunded to your wallet.' : ''}`,
-        createdAt: now,
-        read: false
-      });
-
-      await writeAudit(
-        actor,
-        'reject_verification',
-        'kyc',
-        id,
-        reason,
-        { status: 'pending' },
-        { status: 'rejected', refunded }
-      );
-
-      return {
-        status: 'rejected',
-        refunded
-      };
-    } catch (e) {
-      await kycRef
-        .child('status')
-        .transaction(cur =>
-          cur === 'reviewing' ? 'pending' : undefined
-        )
-        .catch(() => {});
-
       throw e;
     }
   });
@@ -2014,6 +1776,12 @@ export default function registerAdminV1({
       );
     }
 
+    const [urec, settingsRaw] = await Promise.all([
+      val(`users/${uid}`),
+      val('platformSettings')
+    ]);
+    const feeRate = Math.min(1, Math.max(0, Number((settingsRaw || {}).platformFeeRate ?? 0.2)));
+
     const [tops, subs, legacy, wds] =
       await Promise.all([
         val(`walletTopups/${uid}`),
@@ -2054,7 +1822,7 @@ export default function registerAdminV1({
         totalEarned += Number(
           x.netCredited != null
             ? x.netCredited
-            : Number(x.rewardAmount || 0) * 0.8
+            : Number(x.rewardAmount || 0) * (1 - feeRate)
         );
       }
     });
@@ -2096,9 +1864,20 @@ export default function registerAdminV1({
       pendingOther - Number(w.amount || 0)
     );
 
+    // Money that reached the wallet in ways other than top-ups and tasks: admin adjustments,
+    // Airtime to Cash credits and verification refunds. Without these an honest user looks suspicious.
+    let otherCredits = 0;
+    for (const a of Object.values((urec && urec.adminWalletAdjustments) || {})) {
+      otherCredits += Number(a && a.amount || 0);
+    }
+    for (const [k, c] of Object.entries((urec && urec.adminRefundClaims) || {})) {
+      if (/^(airtimecash_|kyc_)/.test(k)) otherCredits += Number(c && c.amount || 0);
+    }
+
     const expected =
       totalToppedUp +
-      totalEarned -
+      totalEarned +
+      otherCredits -
       totalWithdrawn -
       pendingOther;
 
@@ -2116,11 +1895,14 @@ export default function registerAdminV1({
         totalToppedUp: r2(totalToppedUp),
         totalEarned: r2(totalEarned),
         totalWithdrawn: r2(totalWithdrawn),
+        otherCredits: r2(otherCredits),
         totalPendingOther: r2(pendingOther),
         expectedBalanceBefore: r2(expected),
         actualBalanceBefore: r2(actual),
         mismatch: r2(mismatch),
-        isFraud: Math.abs(mismatch) > 5
+        // Only flag a balance that is HIGHER than the history can explain. A lower balance is normal:
+        // people spend on data, airtime, promotions and shop orders, which this check does not list.
+        isFraud: mismatch > 5
       }
     };
   });
